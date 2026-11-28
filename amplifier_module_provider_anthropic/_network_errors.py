@@ -89,11 +89,22 @@ def can_promote(error):
         ):
             return False
         chain = exception_chain(error)
-        return any(r["failure"] is e for r in records for e in chain) and not any(
+        return any(r["failure"] is e for r in records for e in explicit_cause_chain(error)) and not any(
             isinstance(e, ssl.SSLCertVerificationError) for e in chain
         )
     except Exception:
         return False
+
+
+def explicit_cause_chain(error):
+    result, seen = [], set()
+    while error is not None:
+        if id(error) in seen or len(result) >= 64:
+            raise ValueError("Invalid explicit cause chain")
+        seen.add(id(error))
+        result.append(error)
+        error = error.__cause__
+    return result
 
 
 def exception_chain(error):
