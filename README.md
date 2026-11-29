@@ -727,7 +727,12 @@ is copied. The existing image/key redaction and known credential/URL-userinfo
 omission apply before subscribers. Unrecognized validation prose remains
 content-sensitive even after redaction; ordinary logs must never receive it.
 `raw_capture_status: prepared` means the provider prepared a copy, **not** that a
-host saved it. Optional subscribers are bounded to 250 ms each. A failed/timed-out
+host saved it. Metadata subscribers are bounded to 250 ms. Private failure
+capture has a separate three-second bound: real host redaction plus durable
+storage measured 0.384 s for 3,500,000-byte input and 1.631 s for 15,990,000 bytes.
+This adds headroom without changing the five-second count deadline; cancellation
+still propagates during capture. Storage slower than that remains explicitly
+unavailable and never triggers another count. A failed/timed-out
 private subscriber produces a content-free `capture_unavailable` phase when that
 metadata subscriber remains available; it cannot replace the original count
 failure. Cancellation propagates and no count, generation or summary is replayed.

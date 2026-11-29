@@ -474,6 +474,9 @@ _STATIC_BUDGET_MODEL_VERSIONS: dict[str, frozenset[tuple[int, int]]] = {
 _INPUT_BUDGET_SAFETY_RESERVE = 4096
 _COUNT_TOKENS_TIMEOUT_SECONDS = 5.0
 _COUNT_OBSERVER_TIMEOUT_SECONDS = 0.25
+# Private opt-in failure copies include host redaction and durable storage.
+# Measured 15.99 MB host capture took 1.63 s; metadata keeps its smaller bound.
+_COUNT_RAW_OBSERVER_TIMEOUT_SECONDS = 3.0
 
 # The count endpoint deliberately accepts a narrower request shape than
 # messages.create(). Project from the one shared assembled request instead of
@@ -4893,7 +4896,7 @@ class AnthropicProvider:
                     private = observation.private_failure(body, secret=self._api_key,
                                                            redact_text=_redact_url_credentials)
                     await asyncio.wait_for(self._emit_provider_event(COUNT_RAW_EVENT, {**row, **private}),
-                                           timeout=_COUNT_OBSERVER_TIMEOUT_SECONDS)
+                                           timeout=_COUNT_RAW_OBSERVER_TIMEOUT_SECONDS)
                 except Exception as capture_error:
                     # Never claim that a private copy was saved if its consumer
                     # failed/timed out. A late storage write is not a receipt.

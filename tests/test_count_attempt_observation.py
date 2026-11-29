@@ -196,6 +196,7 @@ def test_private_observer_timeout_is_visible_without_masking_original_failure(mo
         coordinator.hooks.emit = observe
         provider.client.messages.count_tokens = count
         monkeypatch.setattr(module, "_COUNT_OBSERVER_TIMEOUT_SECONDS", 0.01)
+        monkeypatch.setattr(module, "_COUNT_RAW_OBSERVER_TIMEOUT_SECONDS", 0.01)
         with pytest.raises(TokenCountError) as raised:
             await provider.request_budget(request(), context_estimate=1, require_measurement=True)
         rows = [row for event, row in coordinator.hooks.events if event == EVENT]
@@ -270,4 +271,38 @@ def test_concurrent_count_failures_keep_their_own_frozen_input_and_id():
             assert row["raw_request"] == calls[index - 1]
             assert row["count_id"] == outcome.count_failure["count_id"]
         assert copies["req_1"]["count_id"] != copies["req_2"]["count_id"]
+    asyncio.run(run())
+
+
+def test_private_storage_has_separate_budget_from_metadata_and_count(monkeypatch):
+    async def run():
+        provider = AnthropicProvider(api_key=SECRET, config={"default_model": MODEL, "raw": True})
+        provider.coordinator = FakeCoordinator()
+        emit = provider.coordinator.hooks.emit
+        calls = []
+
+        async def observe(event, data):
+            if event == RAW_EVENT:
+                await asyncio.sleep(0.02)  # Exceeds metadata budget; within private capture budget.
+            await emit(event, data)
+
+        async def count(**kwargs):
+            calls.append(kwargs)
+            raise anthropic.BadRequestError("private", response=httpx2.Response(400,
+                request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages/count_tokens")),
+                body={"error": {"type": "invalid_request_error", "message": PRIVATE}})
+
+        monkeypatch.setattr(module, "_COUNT_OBSERVER_TIMEOUT_SECONDS", 0.01)
+        monkeypatch.setattr(module, "_COUNT_RAW_OBSERVER_TIMEOUT_SECONDS", 0.1)
+        provider.coordinator.hooks.emit = observe
+        provider.client.messages.count_tokens = count
+        with pytest.raises(TokenCountError) as raised:
+            await provider.request_budget(request(), context_estimate=1, require_measurement=True)
+        events = provider.coordinator.hooks.events
+        copy = next(row for event, row in events if event == RAW_EVENT)
+        assert copy["count_id"] == raised.value.count_failure["count_id"]
+        assert raised.value.count_failure["category"] == "invalid_request"
+        assert len(calls) == 1 and calls[0]["timeout"] == 5.0
+        assert not any(row.get("phase") == "capture_unavailable" for _, row in events)
+        await provider.close()
     asyncio.run(run())
