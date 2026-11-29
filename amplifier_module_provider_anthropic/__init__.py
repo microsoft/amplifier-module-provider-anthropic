@@ -70,6 +70,7 @@ from anthropic._exceptions import (
 )  # Not exported in public API as of SDK v0.96.0 (private import still works)
 
 from ._cost import compute_cost_result, get_rates, pricing_metadata, resolve_inference_geo
+from ._count_observation import CountObservation, EVENT as COUNT_EVENT, RAW_EVENT as COUNT_RAW_EVENT
 from ._image_content import (
     content_envelope, diagnostic_copy, image_block, image_echoes,
     output_envelope, sanitize_image_error, text_position, tool_content, unavailable,
@@ -472,6 +473,7 @@ _STATIC_BUDGET_MODEL_VERSIONS: dict[str, frozenset[tuple[int, int]]] = {
 # intact.
 _INPUT_BUDGET_SAFETY_RESERVE = 4096
 _COUNT_TOKENS_TIMEOUT_SECONDS = 5.0
+_COUNT_OBSERVER_TIMEOUT_SECONDS = 0.25
 
 # The count endpoint deliberately accepts a narrower request shape than
 # messages.create(). Project from the one shared assembled request instead of
@@ -872,7 +874,7 @@ async def mount(coordinator: ModuleCoordinator, config: dict[str, Any] | None = 
     coordinator.register_contributor(
         "observability.events",
         "provider-anthropic",
-        lambda: [PROVIDER_TOKEN_COUNT_UNAVAILABLE, PROVIDER_COMPACTION_RESPONSE],
+        lambda: [PROVIDER_TOKEN_COUNT_UNAVAILABLE, PROVIDER_COMPACTION_RESPONSE, COUNT_EVENT, COUNT_RAW_EVENT],
     )
     logger.info("Mounted AnthropicProvider")
 
@@ -4858,6 +4860,51 @@ class AnthropicProvider:
             # CancelledError is intentionally not caught.
             pass
 
+    async def _observe_count_result(self, observation, *, category=None, error=None, count=None):
+        """Optional bounded evidence cannot replace the count result or retry it."""
+        if observation is None:
+            return
+        try:
+            fields = {}
+            if category is not None:
+                fields["category"] = category
+            if isinstance(error, AnthropicAPIStatusError):
+                status = error.status_code
+                if type(status) is int and 100 <= status <= 599:
+                    fields["status_code"] = status
+                request_id = bounded_identifier(error.request_id, 128)
+                if request_id is not None:
+                    fields["request_id"] = request_id
+                if status == 400:
+                    fields.update(validation_detail(error.body))
+            if isinstance(error, AnthropicAPITimeoutError):
+                fields["timeout_phase"] = "sdk_timeout"
+            elif isinstance(error, asyncio.TimeoutError):
+                fields["timeout_phase"] = "outer_deadline"
+            if count is not None:
+                fields["input_tokens"] = count
+            row = observation.finish(phase="failed" if category else "completed", **fields)
+            # Subscribers are optional diagnostics, not an unbounded admission
+            # gate. Cancellation remains cancellation, including during capture.
+            await asyncio.wait_for(self._emit_provider_event(COUNT_EVENT, row), timeout=_COUNT_OBSERVER_TIMEOUT_SECONDS)
+            if category and self.raw:
+                body = error.body if isinstance(error, AnthropicAPIStatusError) else None
+                try:
+                    private = observation.private_failure(body, secret=self._api_key,
+                                                           redact_text=_redact_url_credentials)
+                    await asyncio.wait_for(self._emit_provider_event(COUNT_RAW_EVENT, {**row, **private}),
+                                           timeout=_COUNT_OBSERVER_TIMEOUT_SECONDS)
+                except Exception as capture_error:
+                    # Never claim that a private copy was saved if its consumer
+                    # failed/timed out. A late storage write is not a receipt.
+                    capture_status = "timeout" if isinstance(capture_error, TimeoutError) else "unavailable"
+                    await asyncio.wait_for(self._emit_provider_event(COUNT_EVENT, {
+                        **row, "phase": "capture_unavailable", "count_phase": "failed",
+                        "capture_status": capture_status}), timeout=_COUNT_OBSERVER_TIMEOUT_SECONDS)
+        except Exception:
+            # No arbitrary observer exception or SDK response prose in logs.
+            pass
+
     def supports_native_compaction(self, *, model: str | None = None) -> bool:
         """Local qualification for signed-block creation and replay, with no discovery."""
         if type(self) is not AnthropicProvider or (model or self.default_model) not in _compaction.MODELS:
@@ -4930,9 +4977,14 @@ class AnthropicProvider:
         require_measurement: bool = False,
     ) -> dict[str, Any] | None:
         """Optional callers may decline counting. Exact callers receive a classified failure."""
+        observation = None
+
         def unavailable(category: str, status: int | None = None) -> None:
             if require_measurement:
-                raise TokenCountError(category, status) from None
+                failure = TokenCountError(category, status)
+                if observation is not None:
+                    failure.count_failure["count_id"] = observation.count_id
+                raise failure from None
             return None
 
         if (
@@ -4995,22 +5047,41 @@ class AnthropicProvider:
             or output <= 0
         ):
             return unavailable("invalid_request")
+        count_params = self._count_tokens_params(params)
+        if (metadata.get("purpose") == "context-compaction" or self.raw) and self.coordinator is not None:
+            try:
+                observation = CountObservation(count_params,
+                    purpose="context-compaction" if metadata.get("purpose") == "context-compaction" else "foreground",
+                    native_summary=native_summary, raw=self.raw)
+            except Exception:
+                pass  # Diagnostic construction cannot prevent a count.
+        if observation is not None:
+            observation.start()
         try:
             token_count = await asyncio.wait_for(
                 self.client.messages.count_tokens(
-                    **self._count_tokens_params(params),
+                    **count_params,
                     timeout=_COUNT_TOKENS_TIMEOUT_SECONDS,
                 ),
                 timeout=_COUNT_TOKENS_TIMEOUT_SECONDS,
             )
         except (asyncio.TimeoutError, AnthropicAPITimeoutError) as error:
+            if observation is not None:
+                observation.stop()
             await self._warn_count_unavailable(model, "timeout", error)
+            await self._observe_count_result(observation, category="timeout", error=error)
             return unavailable("timeout")
         except AnthropicRateLimitError as error:
+            if observation is not None:
+                observation.stop()
             await self._warn_count_unavailable(model, "rate_limit", error)
+            await self._observe_count_result(observation, category="rate_limit", error=error)
             return unavailable("rate_limit", 429)
         except Exception as error:  # noqa: BLE001 -- count failures must fail closed
+            if observation is not None:
+                observation.stop()
             await self._warn_count_unavailable(model, "request_error", error)
+            await self._observe_count_result(observation, category="request_error", error=error)
             if isinstance(error, AnthropicAPIConnectionError):
                 return unavailable("connection")
             if isinstance(error, AnthropicAPIStatusError):
@@ -5020,6 +5091,8 @@ class AnthropicProvider:
                 )
                 return unavailable(category, status)
             return unavailable("invalid_response")
+        if observation is not None:
+            observation.stop()
         counted_input = getattr(token_count, "input_tokens", None)
         if (
             isinstance(counted_input, bool)
@@ -5027,7 +5100,9 @@ class AnthropicProvider:
             or counted_input < 0
         ):
             await self._warn_count_unavailable(model, "malformed_response")
+            await self._observe_count_result(observation, category="malformed_response")
             return unavailable("invalid_response")
+        await self._observe_count_result(observation, count=counted_input)
         estimated = counted_input + _INPUT_BUDGET_SAFETY_RESERVE
         target = context_estimate
         if estimated > limit:
@@ -5045,6 +5120,7 @@ class AnthropicProvider:
                 "kind": "provider_count",
                 "source": "anthropic.messages.count_tokens",
                 "input_tokens": counted_input,
+                **({"count_id": observation.count_id} if observation is not None else {}),
             },
         }
 

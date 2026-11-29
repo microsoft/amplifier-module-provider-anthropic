@@ -545,6 +545,11 @@ data/URLs are omitted before the first hook subscriber. The actual SDK request
 is unchanged. This is not a general-purpose redactor for arbitrary text or SDK
 tracing outside the provider's events.
 
+Failed token counts use the separate `provider:token_count:raw` event described
+below; they are not model generations. A host consuming that event must keep its
+payload in private opt-in storage and remove inline raw fields before ordinary
+logs, exported diagnostics, or public APIs.
+
 ### Ordinary chat images
 
 User images (including earlier user turns) and call-bound tool results use native
@@ -696,6 +701,39 @@ delivery guarantee. No app UI automatically displays the new fields: a
 subscribing observer such as Context Intelligence must capture them, and a
 supported bounded reader may inspect the safe event. This change does not add
 a count-only live action, authorize provider calls, or resume a halted session.
+
+Maintenance requests (`metadata.purpose == "context-compaction"`) and explicitly
+raw-enabled foreground requests additionally emit `provider:token_count` after
+the original count settles. Each observed attempt has a fresh canonical UUID4
+`count_id`, closed purpose/native-summary markers, model/route, elapsed time,
+and `phase: completed|failed`. Failure metadata includes the existing safe
+validation fields, response request ID/status when present, and distinguishes
+the outer count deadline from an SDK timeout. These attempts are not deduplicated.
+The same ID appears in successful `measurement.count_id` or required-count
+`TokenCountError.count_failure.count_id`; it is correlation, never retry authority.
+
+The `request` metadata describes role/content-block counts, control presence,
+known beta names (unknown names are counted, not exported), and a SHA256 of the
+canonical sorted-key UTF-8 JSON **projected SDK body**. Transport headers are
+excluded; the fingerprint is distinct from any later redacted artifact hash.
+Fingerprint/copy work has a 16 MiB limit and bounded structural traversal;
+unsupported or oversized inputs are explicitly unavailable/bounded. This does
+not turn an incomplete diagnostic into an exact replay input.
+
+With `raw: true`, failed observed attempts also emit `provider:token_count:raw`
+with `raw_request` (that frozen projected body) and `raw_response` (SDK error body
+only, capped at 64 KiB). No SDK request object, transport headers or configuration
+is copied. The existing image/key redaction and known credential/URL-userinfo
+omission apply before subscribers. Unrecognized validation prose remains
+content-sensitive even after redaction; ordinary logs must never receive it.
+`raw_capture_status: prepared` means the provider prepared a copy, **not** that a
+host saved it. Optional subscribers are bounded to 250 ms each. A failed/timed-out
+private subscriber produces a content-free `capture_unavailable` phase when that
+metadata subscriber remains available; it cannot replace the original count
+failure. Cancellation propagates and no count, generation or summary is replayed.
+These observations cannot recover previously discarded failures or establish
+that compaction succeeded.
+
 An explicit `ChatRequest.max_output_tokens` remains
 the wire output cap even when adaptive thinking would otherwise enlarge an
 implicit cap.
