@@ -288,10 +288,38 @@ class TestGetCapabilitiesHaiku:
         caps = AnthropicProvider._get_capabilities("claude-haiku-4-5-20251001")
         assert "thinking" in caps.capability_tags
 
-    def test_haiku_45_has_fast_tag(self):
-        """Haiku 4.5 retains the 'fast' tag."""
+    def test_haiku_45_has_fast_and_cheap_tags(self):
+        """Haiku 4.5 advertises both 'fast' and 'cheap' capability tags."""
         caps = AnthropicProvider._get_capabilities("claude-haiku-4-5-20251001")
         assert "fast" in caps.capability_tags
+        assert "cheap" in caps.capability_tags
+
+    def test_haiku_55_has_fast_and_cheap_tags(self):
+        """Haiku 5.5 advertises both 'fast' and 'cheap' capability tags."""
+        caps = AnthropicProvider._get_capabilities("claude-haiku-5-5")
+        assert "fast" in caps.capability_tags
+        assert "cheap" in caps.capability_tags
+
+    def test_haiku_35_and_latest_have_fast_and_cheap_tags(self):
+        """All Haiku family variants advertise both 'fast' and 'cheap' tags."""
+        for model_id in ("claude-haiku-3-5-20250929", "claude-haiku-4-5", "claude-haiku-latest"):
+            caps = AnthropicProvider._get_capabilities(model_id)
+            assert "fast" in caps.capability_tags
+            assert "cheap" in caps.capability_tags
+
+    def test_non_haiku_families_do_not_advertise_fast_or_cheap(self):
+        """Sonnet, Opus, Fable, and Mythos do not advertise 'fast' or 'cheap'."""
+        for model_id in (
+            "claude-sonnet-4-5-20250929",
+            "claude-sonnet-5-5",
+            "claude-opus-4-6",
+            "claude-opus-5-5",
+            "claude-fable-5-1",
+            "claude-mythos-5",
+        ):
+            caps = AnthropicProvider._get_capabilities(model_id)
+            assert "fast" not in caps.capability_tags
+            assert "cheap" not in caps.capability_tags
 
     def test_haiku_45_family(self):
         caps = AnthropicProvider._get_capabilities("claude-haiku-4-5-20251001")

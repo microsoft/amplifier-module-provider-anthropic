@@ -5,7 +5,6 @@ from copy import deepcopy
 from dataclasses import FrozenInstanceError
 import inspect
 import traceback
-from types import SimpleNamespace
 
 import httpx2
 import pytest
@@ -52,85 +51,29 @@ def test_invalid_filters_fail_closed(filters):
         AnthropicProvider(config={"model_filters": filters})
 
 
-def test_filter_snapshot_and_fresh_metadata(monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+def test_filter_snapshot_and_fresh_metadata():
     values = {"include": ["claude-haiku-*"]}
     provider = AnthropicProvider(config={"model_filters": values, "filtered": True})
     values["include"].append("*")
     info = provider.get_model_list_info()
     assert set(info) == {
         "version", "source", "filters_keyword", "filters_schema",
-        "default_filters", "unfiltered", "override", "purpose_recommendations",
+        "default_filters", "unfiltered", "override",
     }
+    assert "purpose_recommendations" not in info
     assert info["source"] == "provider-api"
     assert info["override"] == "replace"
     assert info["filters_keyword"] == "filters"
     assert info["default_filters"]["include"] == ["claude-haiku-*"]
-    assert info["purpose_recommendations"] == {"prompt-suggestions": ["claude-haiku-5-5"]}
     before = deepcopy(info)
     info["default_filters"]["include"].append("*")
     info["filters_schema"]["properties"].clear()
-    info["purpose_recommendations"]["prompt-suggestions"].append("caller-mutation")
-    info["purpose_recommendations"]["other-purpose"] = []
     assert provider.get_model_list_info() == before
     assert provider._client is None
     with pytest.raises(FrozenInstanceError):
         provider._model_filters.hide_dated = True
     assert AnthropicProvider(config={"filtered": False})._model_filters == ModelFilters()
     assert AnthropicProvider(config={"filtered": True, "model_filters": {}})._model_filters == ModelFilters()
-
-
-@pytest.mark.parametrize("base_url", [None, "", "https://api.anthropic.com", "https://api.anthropic.com/"])
-def test_purpose_recommendations_are_offline_policy_not_inventory(monkeypatch, base_url):
-    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
-    provider = AnthropicProvider(config={
-        "base_url": base_url, "model_filters": {"include": []},
-        "default_model": "claude-haiku-4-5",
-    })
-    assert provider.get_model_list_info()["purpose_recommendations"] == {
-        "prompt-suggestions": ["claude-haiku-5-5"],
-    }
-    assert provider._client is None
-    assert provider._family_latest == {}
-    assert provider._runtime_model_info_cache == {}
-    assert provider._model_filters.include == ()
-    assert provider.default_model == "claude-haiku-4-5"
-
-
-@pytest.mark.parametrize("base_url", [
-    "https://proxy.test", "http://api.anthropic.com", "https://api.anthropic.com.evil.test",
-    "https://api.anthropic.com/custom", "https://api.anthropic.com?query=1",
-    "https://user:pass@api.anthropic.com", "not-a-url",
-])
-def test_custom_endpoint_has_no_official_purpose_recommendations(monkeypatch, base_url):
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
-    provider = AnthropicProvider(config={"base_url": base_url})
-    assert provider.get_model_list_info()["purpose_recommendations"] == {}
-    assert provider._client is None
-
-
-def test_purpose_endpoint_precedence_and_provider_identity(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://proxy.test")
-    provider = AnthropicProvider()
-    assert provider.get_model_list_info()["purpose_recommendations"] == {}
-    provider = AnthropicProvider(config={"base_url": "https://api.anthropic.com"})
-    assert provider.get_model_list_info()["purpose_recommendations"]["prompt-suggestions"] == [
-        "claude-haiku-5-5",
-    ]
-    # An already-bound client, not subsequently changed config/env, is authority.
-    provider._client = SimpleNamespace(base_url="https://proxy.test")
-    assert provider.get_model_list_info()["purpose_recommendations"] == {}
-    provider._client = SimpleNamespace(base_url="https://api.anthropic.com/")
-    assert provider.get_model_list_info()["purpose_recommendations"]["prompt-suggestions"] == [
-        "claude-haiku-5-5",
-    ]
-
-    class CustomProvider(AnthropicProvider):
-        pass
-
-    assert CustomProvider(config={
-        "base_url": "https://api.anthropic.com",
-    }).get_model_list_info()["purpose_recommendations"] == {}
 
 
 def test_numeric_latest_aliases_snapshots_and_distinct_newer_preview():
@@ -177,7 +120,7 @@ async def test_default_and_override_no_hidden_policy(wire):
     wire.responses.extend([_page(*ids) for _ in range(6)])
     provider = wire.provider(base_url="https://api.anthropic.com")
     metadata = provider.get_model_list_info()
-    assert metadata["purpose_recommendations"] == {"prompt-suggestions": ["claude-haiku-5-5"]}
+    assert "purpose_recommendations" not in metadata
     assert not wire.requests
     assert provider._client is None
     assert [m.id for m in await provider.list_models()] == ["claude-sonnet-5-5"]
@@ -351,3 +294,26 @@ async def test_lifecycle_is_identical_on_every_native_page(wire):
         ["active"], ["active"],
     ]
     assert [r.url.params["limit"] for r in wire.requests] == ["1000", "1000"]
+
+
+@pytest.mark.asyncio
+async def test_listed_model_info_advertises_fast_and_cheap_only_for_haiku(wire):
+    haiku_ids = ["claude-haiku-5-5", "claude-haiku-4-5", "claude-haiku-4-5-20251001"]
+    non_haiku_ids = [
+        "claude-sonnet-5-5",
+        "claude-sonnet-4-5-20250929",
+        "claude-opus-5-5",
+        "claude-opus-4-6",
+        "claude-fable-5-1",
+        "claude-mythos-5",
+    ]
+    wire.responses.append(_page(*haiku_ids, *non_haiku_ids))
+    models = {m.id: m for m in await wire.provider().list_models(filters={})}
+
+    for model_id in haiku_ids:
+        assert "fast" in models[model_id].capabilities
+        assert "cheap" in models[model_id].capabilities
+
+    for model_id in non_haiku_ids:
+        assert "fast" not in models[model_id].capabilities
+        assert "cheap" not in models[model_id].capabilities
