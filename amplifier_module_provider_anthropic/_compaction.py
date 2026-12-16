@@ -10,7 +10,26 @@ from ._image_content import image_values
 KEY = "anthropic:compaction"
 BETA = "compact-2026-09-04"
 PORTABLE = "context-managed:portable-summary"
-MODELS = frozenset({"claude-sonnet-5-5", "claude-fable-5-2"})
+# Documented models supporting compact-2026-09-04 on-demand compaction.
+# https://platform.claude.com/docs/en/build-with-claude/compaction-background
+MODELS = frozenset({
+    "claude-fable-5-2",
+    "claude-mythos-5-2",
+    "claude-fable-5-1",
+    "claude-mythos-5-1",
+    "claude-fable-5",
+    "claude-mythos-5",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5",
+    "claude-haiku-5-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+})
+_THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 
 
 def validate_block(block):
@@ -65,13 +84,81 @@ def load_block(message, model, scope):
     return copy.deepcopy(block)
 
 
+def _strip_thinking_for_compaction(messages):
+    """Remove historical thinking/redacted_thinking blocks from compaction input.
+
+    Standalone compaction requests deliberately omit top-level ``thinking``
+    configuration (and may cover non-contiguous recovery windows where earlier
+    prefix messages were omitted). Leaving signed thinking blocks inside such
+    messages causes Anthropic's ``/messages/count_tokens`` and ``/messages``
+    endpoints to reject the request with HTTP 400 signature-mismatch errors.
+    """
+    if not isinstance(messages, list):
+        return messages
+    sanitized = []
+    changed = False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            sanitized.append(msg)
+            continue
+        content = msg.get("content")
+        if msg.get("role") == "assistant" and isinstance(content, list):
+            kept = [
+                block
+                for block in content
+                if not (
+                    isinstance(block, dict)
+                    and block.get("type") in {"thinking", "redacted_thinking"}
+                )
+            ]
+            if len(kept) != len(content):
+                changed = True
+                if not kept:
+                    # Thinking-only assistant message: drop cleanly rather than
+                    # sending an invalid empty content list.
+                    continue
+                msg = {**msg, "content": kept}
+        # Merge consecutive same-role messages if a thinking-only assistant turn
+        # between two user turns was dropped.
+        if (
+            sanitized
+            and isinstance(sanitized[-1], dict)
+            and isinstance(msg, dict)
+            and sanitized[-1].get("role") == msg.get("role")
+        ):
+            prev = sanitized[-1]
+            prev_c = prev.get("content")
+            cur_c = msg.get("content")
+            prev_blocks = (
+                list(prev_c)
+                if isinstance(prev_c, list)
+                else ([{"type": "text", "text": prev_c}] if isinstance(prev_c, str) and prev_c else [])
+            )
+            cur_blocks = (
+                list(cur_c)
+                if isinstance(cur_c, list)
+                else ([{"type": "text", "text": cur_c}] if isinstance(cur_c, str) and cur_c else [])
+            )
+            sanitized[-1] = {**prev, "content": prev_blocks + cur_blocks}
+            changed = True
+        else:
+            sanitized.append(msg)
+    return sanitized if changed else messages
+
+
 def request_params(assembled):
     """Use the same native input for authoritative count and signed summary creation."""
     params = {key: assembled[key] for key in
               ("model", "messages", "system", "tools", "max_tokens", "extra_headers")
               if key in assembled}
+    if "messages" in params:
+        params["messages"] = _strip_thinking_for_compaction(params["messages"])
     headers = dict(params.get("extra_headers") or {})
-    betas = [v for v in headers.get("anthropic-beta", "").split(",") if v]
+    betas = [
+        v
+        for v in headers.get("anthropic-beta", "").split(",")
+        if v and v != _THINKING_BINDING_BETA
+    ]
     if BETA not in betas:
         betas.append(BETA)
     headers["anthropic-beta"] = ",".join(betas)
@@ -79,9 +166,12 @@ def request_params(assembled):
     return params
 
 
-async def summarize(client, params):
+async def summarize(client, params, *, instructions=None):
+    compaction_body = {"type": "summarize"}
+    if isinstance(instructions, str) and instructions.strip():
+        compaction_body["instructions"] = instructions.strip()
     try:
-        return await client.messages.create(**params, extra_body={"compaction": {"type": "summarize"}})
+        return await client.messages.create(**params, extra_body={"compaction": compaction_body})
     except Exception as exc:
         if not image_values(params):
             raise
