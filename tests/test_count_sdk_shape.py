@@ -37,6 +37,7 @@ def test_actual_sdk_count_serializes_fable_binding_with_adaptive_type(effort):
     body = calls[0][1]
     assert body["thinking"] == {
         "type": "adaptive",
+        "display": "summarized",
         "block_binding": {"prefix_mismatch_behavior": "drop_block"},
     }
     assert "max_tokens" not in body and "output_config" not in body
@@ -63,6 +64,7 @@ def test_automatic_binding_count_and_send_share_explicit_adaptive_contract(effor
         calls.append((request.url.path, body, request.headers))
         assert body["thinking"] == {
             "type": "adaptive",
+            "display": "summarized",
             "block_binding": {"prefix_mismatch_behavior": "drop_block"},
         }
         assert BINDING_BETA in request.headers["anthropic-beta"].split(",")

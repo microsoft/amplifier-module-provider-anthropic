@@ -289,6 +289,7 @@ class TestConfigBudgetReachesTheWire:
 
         assert params["thinking"] == {
             "type": "adaptive",
+            "display": "summarized",
             "block_binding": {"prefix_mismatch_behavior": "drop_block"},
         }
         warnings = _budget_warnings(caplog)
