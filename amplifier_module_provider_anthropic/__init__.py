@@ -4946,7 +4946,12 @@ class AnthropicProvider:
         # Preserve the conversation's system and tools. The summary endpoint does not
         # accept foreground-only settings such as forced tool choice or stop sequences.
         params = _compaction.request_params(assembly.params)
-        response = await _compaction.summarize(self.client, params)
+        instructions = (request.metadata or {}).get("compaction_instructions")
+        response = await _compaction.summarize(
+            self.client,
+            params,
+            instructions=instructions if isinstance(instructions, str) else None,
+        )
         billed = _compaction.billed_usage(response.usage.model_dump(mode="json", exclude_unset=True))
         # SDKs can pass through future or unrecognized strings. Do not log
         # those values, returned messages, signatures, or raw usage objects.

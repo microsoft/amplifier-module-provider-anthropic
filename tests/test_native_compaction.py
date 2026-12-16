@@ -84,7 +84,7 @@ async def test_signed_checkpoint_scope_first_block_and_beta_through_sdk(source, 
     other = AnthropicProvider(api_key="different-key", config={"default_model": target})
     try:
         assert raw.supports_native_compaction(model=source)
-        assert not raw.supports_native_compaction(model="claude-haiku-5-5")
+        assert not raw.supports_native_compaction(model="claude-3-5-haiku-20241022")
         assert calls == []
         history = [Message(role="user", content="Remember amber."), Message(role="assistant", content="Recorded.")]
         result = await raw.compact_context(ChatRequest(messages=history, model=source, max_output_tokens=512))
@@ -225,3 +225,128 @@ async def test_compaction_receipt_contains_only_safe_response_metadata(stop, blo
             assert marker not in caplog.text
     finally:
         await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_compaction_strips_preserved_thinking_and_binding_beta_and_passes_instructions():
+    """Regression for 400 Invalid signature in thinking block on recovered windows."""
+    captured = []
+
+    def serve(request):
+        body = json.loads(request.content)
+        captured.append((request.url.path, body, request.headers.get("anthropic-beta", "")))
+        if request.url.path.endswith("/count_tokens"):
+            return httpx.Response(200, json={"input_tokens": 180})
+        return httpx.Response(200, json={
+            "type": "message", "id": "msg_c2", "role": "assistant", "model": FABLE,
+            "content": [BLOCK], "stop_reason": "compaction", "stop_sequence": None,
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        })
+
+    provider = AnthropicProvider(api_key="test-key", config={"default_model": FABLE})
+    provider._client = AsyncAnthropic(
+        api_key="test-key", base_url="https://api.anthropic.com",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(serve)),
+    )
+    try:
+        from amplifier_core.message_models import ThinkingBlock, TextBlock
+        request = ChatRequest(
+            model=FABLE,
+            max_output_tokens=4096,
+            messages=[
+                Message(role="user", content="Original goal"),
+                Message(role="assistant", content=[
+                    ThinkingBlock(thinking="deep thought", signature="sig-from-earlier-prefix"),
+                    TextBlock(text="Visible answer"),
+                ]),
+                Message(role="user", content="Follow up"),
+                Message(role="assistant", content=[
+                    ThinkingBlock(thinking="only thinking", signature="sig-only-thinking"),
+                ]),
+                Message(role="user", content="Next turn"),
+            ],
+            metadata={
+                "purpose": "context-compaction",
+                "native_compaction_request_context": True,
+                "compaction_instructions": "Focus on file paths and test results.",
+            },
+        )
+        budget = await provider.request_budget(request, context_estimate=0, require_measurement=True)
+        assert budget["measurement"]["input_tokens"] == 180
+        result = await provider.compact_context(request)
+        assert result["kind"] == "native"
+
+        count_call, compact_call = captured
+        assert count_call[0].endswith("/count_tokens")
+        assert compact_call[0].endswith("/messages")
+        # Neither count_tokens nor compact may send historical thinking blocks or binding beta
+        for _, body, beta_hdr in (count_call, compact_call):
+            assert "thinking" not in body
+            assert "thinking-binding-controls-2026-08-01" not in beta_hdr
+            assert _compaction.BETA in beta_hdr.split(",")
+            for msg in body["messages"]:
+                if isinstance(msg.get("content"), list):
+                    assert all(b.get("type") not in {"thinking", "redacted_thinking"} for b in msg["content"])
+                    assert len(msg["content"]) > 0
+            # Preserve exact message count & alternating roles (never drop thinking-only assistant turn)
+            assert len(body["messages"]) == 5
+            roles = [m["role"] for m in body["messages"]]
+            assert roles == ["user", "assistant", "user", "assistant", "user"]
+            assert body["messages"][3]["content"] == [{"type": "text", "text": "[omitted thinking]"}]
+        assert compact_call[1]["compaction"] == {
+            "type": "summarize",
+            "instructions": "Focus on file paths and test results.",
+        }
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_compaction_caps_instructions_at_anthropic_16384_char_limit():
+    captured = []
+
+    def serve(request):
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "type": "message", "id": "msg_c3", "role": "assistant", "model": FABLE,
+            "content": [BLOCK], "stop_reason": "compaction", "stop_sequence": None,
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        })
+
+    provider = AnthropicProvider(api_key="test-key", config={"default_model": FABLE})
+    provider._client = AsyncAnthropic(
+        api_key="test-key", base_url="https://api.anthropic.com",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(serve)),
+    )
+    try:
+        request = ChatRequest(
+            model=FABLE,
+            max_output_tokens=4096,
+            messages=[Message(role="user", content="hello")],
+            metadata={
+                "purpose": "context-compaction",
+                "native_compaction_request_context": True,
+                "compaction_instructions": "X" * 20_000,
+            },
+        )
+        await provider.compact_context(request)
+        assert len(captured[0]["compaction"]["instructions"]) == 16_384
+    finally:
+        await provider.close()
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-fable-5-2",
+        "claude-mythos-5-2",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-opus-4-8",
+        "claude-sonnet-4-6",
+    ],
+)
+def test_supports_native_compaction_covers_documented_compact_2026_09_04_models(model):
+    provider = AnthropicProvider(api_key="test-key", config={"default_model": model})
+    assert provider.supports_native_compaction(model=model)
