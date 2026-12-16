@@ -288,13 +288,49 @@ async def test_compaction_strips_preserved_thinking_and_binding_beta_and_passes_
                 if isinstance(msg.get("content"), list):
                     assert all(b.get("type") not in {"thinking", "redacted_thinking"} for b in msg["content"])
                     assert len(msg["content"]) > 0
-            # Consecutive user messages after dropping thinking-only assistant must be merged
+            # Preserve exact message count & alternating roles (never drop thinking-only assistant turn)
+            assert len(body["messages"]) == 5
             roles = [m["role"] for m in body["messages"]]
-            assert all(roles[i] != roles[i + 1] for i in range(len(roles) - 1))
+            assert roles == ["user", "assistant", "user", "assistant", "user"]
+            assert body["messages"][3]["content"] == [{"type": "text", "text": "[omitted thinking]"}]
         assert compact_call[1]["compaction"] == {
             "type": "summarize",
             "instructions": "Focus on file paths and test results.",
         }
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_compaction_caps_instructions_at_anthropic_16384_char_limit():
+    captured = []
+
+    def serve(request):
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "type": "message", "id": "msg_c3", "role": "assistant", "model": FABLE,
+            "content": [BLOCK], "stop_reason": "compaction", "stop_sequence": None,
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        })
+
+    provider = AnthropicProvider(api_key="test-key", config={"default_model": FABLE})
+    provider._client = AsyncAnthropic(
+        api_key="test-key", base_url="https://api.anthropic.com",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(serve)),
+    )
+    try:
+        request = ChatRequest(
+            model=FABLE,
+            max_output_tokens=4096,
+            messages=[Message(role="user", content="hello")],
+            metadata={
+                "purpose": "context-compaction",
+                "native_compaction_request_context": True,
+                "compaction_instructions": "X" * 20_000,
+            },
+        )
+        await provider.compact_context(request)
+        assert len(captured[0]["compaction"]["instructions"]) == 16_384
     finally:
         await provider.close()
 

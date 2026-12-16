@@ -84,6 +84,9 @@ def load_block(message, model, scope):
     return copy.deepcopy(block)
 
 
+_MAX_COMPACTION_INSTRUCTIONS_CHARS = 16_384
+
+
 def _strip_thinking_for_compaction(messages):
     """Remove historical thinking/redacted_thinking blocks from compaction input.
 
@@ -92,6 +95,10 @@ def _strip_thinking_for_compaction(messages):
     prefix messages were omitted). Leaving signed thinking blocks inside such
     messages causes Anthropic's ``/messages/count_tokens`` and ``/messages``
     endpoints to reject the request with HTTP 400 signature-mismatch errors.
+
+    Crucially, never drop assistant turns or merge neighboring messages:
+    preserving exact message count and alternating roles maintains Anthropic's
+    kept-turn continuity invariant on subsequent foreground requests.
     """
     if not isinstance(messages, list):
         return messages
@@ -114,35 +121,11 @@ def _strip_thinking_for_compaction(messages):
             if len(kept) != len(content):
                 changed = True
                 if not kept:
-                    # Thinking-only assistant message: drop cleanly rather than
-                    # sending an invalid empty content list.
-                    continue
+                    # Preserve the assistant turn slot without dropping/merging
+                    # messages so role alternation and turn continuity remain intact.
+                    kept = [{"type": "text", "text": "[omitted thinking]"}]
                 msg = {**msg, "content": kept}
-        # Merge consecutive same-role messages if a thinking-only assistant turn
-        # between two user turns was dropped.
-        if (
-            sanitized
-            and isinstance(sanitized[-1], dict)
-            and isinstance(msg, dict)
-            and sanitized[-1].get("role") == msg.get("role")
-        ):
-            prev = sanitized[-1]
-            prev_c = prev.get("content")
-            cur_c = msg.get("content")
-            prev_blocks = (
-                list(prev_c)
-                if isinstance(prev_c, list)
-                else ([{"type": "text", "text": prev_c}] if isinstance(prev_c, str) and prev_c else [])
-            )
-            cur_blocks = (
-                list(cur_c)
-                if isinstance(cur_c, list)
-                else ([{"type": "text", "text": cur_c}] if isinstance(cur_c, str) and cur_c else [])
-            )
-            sanitized[-1] = {**prev, "content": prev_blocks + cur_blocks}
-            changed = True
-        else:
-            sanitized.append(msg)
+        sanitized.append(msg)
     return sanitized if changed else messages
 
 
@@ -169,7 +152,7 @@ def request_params(assembled):
 async def summarize(client, params, *, instructions=None):
     compaction_body = {"type": "summarize"}
     if isinstance(instructions, str) and instructions.strip():
-        compaction_body["instructions"] = instructions.strip()
+        compaction_body["instructions"] = instructions.strip()[:_MAX_COMPACTION_INSTRUCTIONS_CHARS]
     try:
         return await client.messages.create(**params, extra_body={"compaction": compaction_body})
     except Exception as exc:
