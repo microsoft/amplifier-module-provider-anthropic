@@ -872,6 +872,7 @@ def test_always_on_models_do_not_gain_manual_thinking_mode_or_budget(
     if model == FABLE_MODEL:
         assert params["thinking"] == {
             "type": "adaptive",
+            "display": "summarized",
             "block_binding": {"prefix_mismatch_behavior": "drop_block"},
         }
     else:

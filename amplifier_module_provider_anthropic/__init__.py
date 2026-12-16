@@ -111,6 +111,7 @@ from ._computer_toolset import (
     guard_sonnet_overrides,
     has_native_computer_history,
     has_neutral_computer_intent,
+    is_first_party_base_url,
     is_opus_55,
     is_sonnet_55,
     native_wire_tool_use,
@@ -4133,7 +4134,20 @@ class AnthropicProvider:
             else prefix_state
         )
         system_msgs = [
-            message for message in request.messages if message.role == "system"
+            message
+            for message in request.messages
+            if message.role == "system"
+            and not (
+                isinstance(getattr(message, "metadata", None), dict)
+                and message.metadata.get("turn_scoped") is True
+            )
+        ]
+        turn_scoped_system_msgs = [
+            message
+            for message in request.messages
+            if message.role == "system"
+            and isinstance(getattr(message, "metadata", None), dict)
+            and message.metadata.get("turn_scoped") is True
         ]
         developer_msgs = [
             message for message in request.messages if message.role == "developer"
@@ -4181,6 +4195,58 @@ class AnthropicProvider:
         ]
         if native_block is not None:
             all_messages.insert(0, {"role": "assistant", "content": [native_block]})
+        # Check whether caller explicitly suppressed anthropic-beta to empty
+        # via extra_request_params before enabling beta-dependent wire shapes.
+        _extra_hdrs = self.extra_request_params.get("extra_headers")
+        _beta_explicitly_suppressed = isinstance(_extra_hdrs, dict) and any(
+            k.lower() == "anthropic-beta" and not str(v or "").strip()
+            for k, v in _extra_hdrs.items()
+        )
+        uses_turn_scoped_inline_system = False
+        if turn_scoped_system_msgs:
+            turn_scoped_text = "\n\n".join(
+                text_position(message.content) for message in turn_scoped_system_msgs
+            ).strip()
+            if turn_scoped_text:
+                trailing_assistant = (
+                    bool(all_messages) and all_messages[-1].get("role") == "assistant"
+                )
+                can_emit_inline_system = (
+                    request_caps.supports_inline_system
+                    and is_first_party_base_url(self._effective_base_url())
+                    and not _beta_explicitly_suppressed
+                    and bool(all_messages)
+                    and not trailing_assistant
+                )
+                if can_emit_inline_system:
+                    all_messages.append(
+                        {
+                            "role": "system",
+                            "content": [{"type": "text", "text": turn_scoped_text}],
+                            "clear_at": "next_user_message",
+                        }
+                    )
+                    uses_turn_scoped_inline_system = True
+                    unstable_suffix_len += 1
+                else:
+                    reminder_msg = {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"<system-reminder>\n{turn_scoped_text}\n</system-reminder>",
+                            }
+                        ],
+                    }
+                    if trailing_assistant:
+                        # Preserve trailing assistant prefill / pause_turn continuation
+                        # by inserting the reminder before it and excluding both from caching.
+                        all_messages.insert(len(all_messages) - 1, reminder_msg)
+                        unstable_suffix_len = max(unstable_suffix_len + 1, 2)
+                    else:
+                        all_messages.append(reminder_msg)
+                        unstable_suffix_len += 1
+                has_ephemeral_signal = True
         observed_state = "disabled"
         if self.enable_prompt_caching:
             self._normalize_content_for_cache_stability(all_messages)
@@ -4660,6 +4726,10 @@ class AnthropicProvider:
         )
         if native_block is not None:
             headers = self._dedupe_headers([*headers, _compaction.BETA])
+        if uses_turn_scoped_inline_system:
+            headers = self._dedupe_headers(
+                [*headers, "mid-conversation-system-clear-at-2026-08-21"]
+            )
         if headers:
             params["extra_headers"] = {
                 **dict(params.get("extra_headers", {})),
@@ -4716,6 +4786,94 @@ class AnthropicProvider:
                 str(exc), provider="anthropic", model=effective_model,
                 status_code=400, retryable=False,
             ) from exc
+        # Models with thinking_always_on=True skip creating params["thinking"]
+        # earlier in assembly; once configure_binding materializes an adaptive
+        # thinking object (e.g. Claude Fable 5.1/5.2), apply thinking.display
+        # so turns do not fall back silently to "omitted".
+        _ALLOWED_THINKING_DISPLAY = frozenset({"summarized", "omitted", "updates"})
+        wire_extra = params.get("extra_body")
+        wire_extra_thinking = (
+            wire_extra.get("thinking") if isinstance(wire_extra, dict) else None
+        )
+        base_thinking = params.get("thinking")
+        merged_thinking: dict[str, Any] = {}
+        if isinstance(base_thinking, dict):
+            merged_thinking.update(base_thinking)
+        if isinstance(wire_extra_thinking, dict):
+            merged_thinking.update(wire_extra_thinking)
+
+        existing_headers = dict(params.get("extra_headers") or {})
+        beta_keys = [
+            k for k in existing_headers if k.lower() == "anthropic-beta"
+        ]
+        beta_suppressed = bool(
+            beta_keys and not str(existing_headers[beta_keys[-1]] or "").strip()
+        )
+
+        if (
+            request_caps.thinking_display_required
+            and merged_thinking.get("type") == "adaptive"
+            and (
+                "display" not in merged_thinking
+                or (
+                    isinstance(wire_extra_thinking, dict)
+                    and "display" not in wire_extra_thinking
+                )
+            )
+        ):
+            raw_display = options.get("thinking_display")
+            if raw_display is None:
+                raw_display = self.config.get("thinking_display")
+            resolved_display = (
+                raw_display
+                if isinstance(raw_display, str) and raw_display in _ALLOWED_THINKING_DISPLAY
+                else merged_thinking.get("display", "summarized")
+            )
+            if not isinstance(resolved_display, str) or resolved_display not in _ALLOWED_THINKING_DISPLAY:
+                resolved_display = "summarized"
+            if resolved_display == "updates" and beta_suppressed:
+                resolved_display = "summarized"
+            if isinstance(wire_extra_thinking, dict):
+                updated_extra = dict(wire_extra)
+                updated_extra_thinking = dict(wire_extra_thinking)
+                updated_extra_thinking["display"] = resolved_display
+                updated_extra["thinking"] = updated_extra_thinking
+                params["extra_body"] = updated_extra
+                wire_extra_thinking = updated_extra_thinking
+            if isinstance(base_thinking, dict):
+                updated_thinking = dict(base_thinking)
+                updated_thinking["display"] = resolved_display
+                params["thinking"] = updated_thinking
+                base_thinking = updated_thinking
+            merged_thinking["display"] = resolved_display
+
+        # If caller explicitly suppressed anthropic-beta to empty, never emit
+        # beta-dependent display="updates" without its required header.
+        if merged_thinking.get("display") == "updates" and beta_suppressed:
+            if isinstance(wire_extra_thinking, dict) and wire_extra_thinking.get("display") == "updates":
+                updated_extra = dict(params.get("extra_body") or {})
+                updated_extra_thinking = dict(wire_extra_thinking)
+                updated_extra_thinking["display"] = "summarized"
+                updated_extra["thinking"] = updated_extra_thinking
+                params["extra_body"] = updated_extra
+                wire_extra_thinking = updated_extra_thinking
+            if isinstance(base_thinking, dict) and base_thinking.get("display") == "updates":
+                updated_thinking = dict(base_thinking)
+                updated_thinking["display"] = "summarized"
+                params["thinking"] = updated_thinking
+                base_thinking = updated_thinking
+            merged_thinking["display"] = "summarized"
+
+        if merged_thinking.get("display") == "updates" and not beta_suppressed:
+            _UPDATES_BETA = "thinking-display-updates-2026-08-18"
+            raw_beta = existing_headers[beta_keys[-1]] if beta_keys else ""
+            values = [v.strip() for v in str(raw_beta or "").split(",") if v.strip()]
+            if _UPDATES_BETA not in values:
+                values.append(_UPDATES_BETA)
+            for k in beta_keys:
+                del existing_headers[k]
+            existing_headers["anthropic-beta"] = ",".join(dict.fromkeys(values))
+            params["extra_headers"] = existing_headers
         return _RequestAssembly(
             params=params,
             prefix_state=staged_prefix_state,
