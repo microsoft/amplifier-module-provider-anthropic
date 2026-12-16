@@ -12,12 +12,14 @@ __amplifier_module_type__ = "provider"
 import asyncio
 import copy
 import difflib
+import errno
 import hashlib
 import json
 import logging
 import math
 import os
 import re
+import ssl
 import time
 import uuid
 from decimal import Decimal
@@ -65,9 +67,13 @@ from anthropic import AuthenticationError as AnthropicAuthenticationError
 from anthropic import BadRequestError as AnthropicBadRequestError
 from anthropic import RateLimitError as AnthropicRateLimitError
 from anthropic import Timeout as AnthropicTimeout
+from anthropic._base_client import (
+    AsyncHttpxClientWrapper,
+)  # The SDK's own default client class; kept so the client type is unchanged
 from anthropic._exceptions import (
     OverloadedError as AnthropicOverloadedError,
 )  # Not exported in public API as of SDK v0.96.0 (private import still works)
+import httpx2
 
 from ._cost import compute_cost_result, get_rates, pricing_metadata, resolve_inference_geo
 from ._count_observation import CountObservation, EVENT as COUNT_EVENT, RAW_EVENT as COUNT_RAW_EVENT
@@ -127,6 +133,77 @@ from ._thinking import (
     is_foreign,
     supports_binding,
 )
+
+# Process-wide TLS trust store, built once on first client creation.
+# httpx2 re-reads certifi's cacert.pem from disk for every new client; that
+# path lives inside the amplifier tool venv, and `amplifier update` replaces
+# the venv while sessions are running. Each sub-agent delegation creates a
+# new client, so without this cache every delegation after an update dies
+# with a bare FileNotFoundError ("[Errno 2] No such file or directory").
+_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _shared_ssl_context() -> ssl.SSLContext | None:
+    """Return the cached process-wide SSL context, building it on first use.
+
+    Returns None if the trust store cannot be read (e.g. the venv was already
+    replaced before the first client existed); callers then fall back to the
+    SDK default path and the ENOENT translation makes the failure loud.
+
+    Known residual: connections through an https://-scheme proxy
+    (HTTPS_PROXY=https://...) are NOT protected -- httpcore2 builds its own
+    lazy certifi-backed context for the proxy hop, so a venv swap still
+    breaks those; they get the loud ENOENT diagnostic instead of surviving.
+    """
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        try:
+            _SSL_CONTEXT = httpx2.create_ssl_context()
+        except OSError:
+            return None
+    return _SSL_CONTEXT
+
+
+def _enoent_in_chain(exc: BaseException) -> bool:
+    """True if exc or any exception in its cause/context chain is ENOENT.
+
+    Walks BOTH __cause__ and __context__: `raise X from Y` inside an
+    `except Z:` block populates both, and the ENOENT can sit on either
+    branch. The traversal is complete (breadth-first, no depth/node budget)
+    -- the seen-set makes it cycle-safe and any real exception graph is
+    finite, so a budget could only ever silently skip the ENOENT and leave
+    it retryable.
+    """
+    seen: set[int] = set()
+    queue: list[BaseException] = [exc]
+    head = 0
+    while head < len(queue):
+        current = queue[head]
+        head += 1
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, OSError) and current.errno == errno.ENOENT:
+            return True
+        for nxt in (current.__cause__, current.__context__):
+            if nxt is not None:
+                queue.append(nxt)
+    return False
+
+
+def _venv_swap_error(exc: BaseException, model: str) -> KernelLLMError:
+    """The non-retryable error for a client file that vanished mid-process."""
+    return KernelLLMError(
+        f"{type(exc).__name__}: [Errno 2] No such file or directory -- a file "
+        "the Anthropic client needs (usually the TLS CA bundle inside the "
+        "amplifier venv) no longer exists. This typically means "
+        "'amplifier update' replaced the venv while this session was "
+        "running. Restart the amplifier session to recover.",
+        provider="anthropic",
+        model=model,
+        retryable=False,
+    )
+
 
 # Params the Messages API still accepts on the wire but the SDK does not expose
 # as typed keyword arguments.
@@ -1569,13 +1646,36 @@ class AnthropicProvider:
             # work to finish. An explicit SDK timeout also disables Anthropic's
             # max_tokens-based non-streaming duration estimate. Use the SDK's
             # re-exported Timeout so this works with its current HTTP transport.
-            self._client = AsyncAnthropic(
-                api_key=self._api_key,
-                base_url=self._base_url,
-                default_headers=self._default_headers,
-                max_retries=0,
-                timeout=self._sdk_timeout,
-            )
+            #
+            # TLS trust store: the SDK's default client reads certifi's CA
+            # bundle from inside the amplifier tool venv each time a client
+            # is built, and `amplifier update` replaces that venv while
+            # sessions run. Build the process-wide SSL context now, while
+            # the bundle exists (see `_shared_ssl_context`), and construct
+            # the client the default way. Only when that construction fails
+            # because a file is gone is the cached context used instead, so
+            # the ordinary path stays the SDK's own default client. With no
+            # cached context (the venv was replaced before any client
+            # existed) the failure is named as a non-retryable error.
+            ssl_context = _shared_ssl_context()
+            options: dict[str, Any] = {
+                "api_key": self._api_key,
+                "base_url": self._base_url,
+                "default_headers": self._default_headers,
+                "max_retries": 0,
+                "timeout": self._sdk_timeout,
+            }
+            try:
+                self._client = AsyncAnthropic(**options)
+            except Exception as e:
+                if not _enoent_in_chain(e):
+                    raise
+                if ssl_context is None:
+                    raise _venv_swap_error(e, self.default_model) from e
+                self._client = AsyncAnthropic(
+                    **options,
+                    http_client=AsyncHttpxClientWrapper(verify=ssl_context),
+                )
         return self._client
 
     def _effective_base_url(self) -> str:
@@ -5765,6 +5865,11 @@ class AnthropicProvider:
                 raise  # Already translated, don't double-wrap
 
             except Exception as e:
+                if _enoent_in_chain(e):
+                    # A file the client depends on (typically the TLS CA
+                    # bundle inside the amplifier venv) vanished mid-process.
+                    # Retrying cannot help; name the real cause instead.
+                    raise _venv_swap_error(e, params["model"]) from e
                 error_msg = safe_error(e)
                 # GAP-016: the Anthropic SDK's own APIConnectionError carries a
                 # fixed, generic message ("Connection error.") regardless of
