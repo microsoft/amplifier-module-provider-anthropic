@@ -26,7 +26,7 @@ from typing import Any
 from typing import ClassVar
 
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import field
 
@@ -96,7 +96,14 @@ class AnthropicModelInfo(ModelInfo):
 
 from . import _compaction
 from ._model_listing import (
-    DEFAULT_FILTERS, LIFECYCLES, ModelFilters, latest_models, model_identity, selector_schema,
+    DEFAULT_FILTERS,
+    LIFECYCLES,
+    ModelFilters,
+    is_model_pattern,
+    latest_models,
+    model_identity,
+    resolve_model_pattern,
+    selector_schema,
 )
 from ._computer_toolset import (
     COMPUTER_TOOLSET_NAME,
@@ -458,6 +465,23 @@ _STATIC_FALLBACK_MODELS: dict[str, str] = {
     "sonnet": "claude-sonnet-5-6",
     "haiku": "claude-haiku-5-5",
 }
+
+# Offline backstop for family glob pattern resolution (e.g. "claude-sonnet-*",
+# "claude-fable-*"). Keeps _STATIC_FALLBACK_MODELS strictly for downward
+# overload/refusal fallback while letting fable globs resolve offline too.
+_STATIC_PATTERN_FALLBACK_MODELS: tuple[str, ...] = (
+    *_STATIC_FALLBACK_MODELS.values(),
+    "claude-fable-5-2",
+)
+
+# Public family-tracking patterns advertised in get_model_list_info() so hosts
+# and UIs can offer "Latest Claude <Family>" options without hardcoding Claude
+# family names.
+_FAMILY_TRACK_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("claude-sonnet-*", "sonnet", "Latest Claude Sonnet"),
+    ("claude-opus-*", "opus", "Latest Claude Opus"),
+    ("claude-haiku-*", "haiku", "Latest Claude Haiku"),
+)
 
 # A preflight is allowed to rely on these static capability entries.  Regular
 # dispatch intentionally has a more optimistic unknown-model path so new
@@ -1141,8 +1165,19 @@ class AnthropicProvider:
         self._client: AsyncAnthropic | None = None  # Lazy init
         self.config = config or {}
         self.coordinator = coordinator
+        # Live-refreshed "newest model per family" and pattern-resolution caches.
+        # Initialized before _default_caps so glob default_model values resolve
+        # synchronously via _resolve_model_sync().
+        self._family_latest: dict[str, str] = {}
+        self._family_latest_attempted = False
+        self._discovered_active_models: tuple[str, ...] = ()
+        self._resolved_model_patterns: dict[str, str] = {}
+        self._pattern_discovery_attempted = False
+        self._pattern_resolution_lock = asyncio.Lock()
         self.default_model = self.config.get("default_model", "claude-sonnet-5-6")
-        self._default_caps = self._get_capabilities(self.default_model)
+        self._default_caps = self._get_capabilities(
+            self._resolve_model_sync(self.default_model)
+        )
 
         # Effort-family config keys. Canonical key: "reasoning_effort" (matches
         # the kernel's portable request.reasoning_effort). Legacy alias:
@@ -1310,11 +1345,6 @@ class AnthropicProvider:
                     f"(got {type(_raw_fallback_models).__name__}). Fix the "
                     f"provider config (settings.yaml / bundle config block)."
                 )
-        # Live-refreshed "newest model per family" cache -- see
-        # _resolve_fallback_model (source 2) and _warm_family_latest.
-        self._family_latest: dict[str, str] = {}
-        self._family_latest_attempted = False
-
         self._persist_fallback_state = self._config_bool(
             self.config.get("persist_fallback_state", False)
         )
@@ -1324,7 +1354,7 @@ class AnthropicProvider:
         # Do not disable the option: a higher-tier per-request model can still
         # use it, and the parent's configuration must remain independent.
         if self._fallback_on_overload:
-            _fam = self._detect_family(self.default_model)
+            _fam = self._detect_family(self._resolve_model_sync(self.default_model))
             if _fam not in _FALLBACK_NEXT_FAMILY:
                 logger.info(
                     "[PROVIDER] default_model=%r (family %r) has no lower-tier "
@@ -1602,24 +1632,38 @@ class AnthropicProvider:
                 and str(endpoint).rstrip("/") == "https://api.anthropic.com" and not self.extra_request_params):
             # Claude hashes the tool definitions, then the system, then messages.
             cache_traits = ["prompt-cache:model-scoped", "prompt-cache:top-level-tools-prefix"]
+        resolved_default = self._resolve_model_sync(self.default_model)
+        if is_model_pattern(self.default_model):
+            default_caps = self._apply_runtime_capability_overrides(
+                self._get_capabilities(resolved_default),
+                self._runtime_model_info_cache.get(resolved_default),
+            )
+            default_max_tokens = (
+                self.max_tokens
+                if "max_tokens" in self.config
+                else default_caps.max_output_tokens
+            )
+        else:
+            default_caps = self._default_caps
+            default_max_tokens = self.max_tokens
         return ProviderInfo(
             id="anthropic",
             display_name="Anthropic",
             credential_env_vars=["ANTHROPIC_API_KEY"],
             capabilities=[
-                *self._default_caps.capability_tags,
+                *default_caps.capability_tags,
                 *cache_traits,
                 "request_budget:provider_count",
             ],
             defaults={
-                "model": self.default_model,
-                "max_tokens": self.max_tokens,
-                "temperature": 0.7 if self._default_caps.supports_sampling else None,
+                "model": resolved_default,
+                "max_tokens": default_max_tokens,
+                "temperature": 0.7 if default_caps.supports_sampling else None,
                 "timeout": None,
                 "context_window": 1000000
-                if self._enable_1m_context and self._default_caps.supports_1m
-                else self._default_caps.base_context_window,
-                "max_output_tokens": self._default_caps.max_output_tokens,
+                if self._enable_1m_context and default_caps.supports_1m
+                else default_caps.base_context_window,
+                "max_output_tokens": default_caps.max_output_tokens,
             },
             config_fields=[
                 ConfigField(
@@ -1856,6 +1900,8 @@ class AnthropicProvider:
         # Update the fallback side channel only after complete validated success.
         # Recommendation overrides do not select inference fallback targets.
         active_ids = [model.id for model, stage in entries if stage == "active"]
+        if active_ids:
+            self._discovered_active_models = tuple(active_ids)
         for model_id in latest_models(active_ids, previews=False):
             identity = model_identity(model_id)
             self._family_latest[identity.family] = model_id
@@ -1921,7 +1967,30 @@ class AnthropicProvider:
                     efforts[model_id] = list(
                         self._get_capabilities(model_id).supported_efforts
                     )
+        pattern_keys = [pattern for pattern, _family, _display_name in _FAMILY_TRACK_SPECS]
+        if is_model_pattern(self.default_model) and self.default_model not in pattern_keys:
+            pattern_keys.append(self.default_model)
+        for pattern in pattern_keys:
+            resolved = self._resolve_model_sync(pattern)
+            if resolved in efforts:
+                efforts[pattern] = list(efforts[resolved])
+            elif model_identity(resolved) is not None:
+                caps = self._get_capabilities(resolved)
+                if caps.supports_output_config and caps.supported_efforts:
+                    efforts[pattern] = list(caps.supported_efforts)
         return efforts
+
+    def _family_tracks(self) -> list[dict[str, str]]:
+        """Metadata for family-tracking model patterns without network I/O."""
+        return [
+            {
+                "id": pattern,
+                "family": family,
+                "display_name": display_name,
+                "resolved_model": self._resolve_model_sync(pattern),
+            }
+            for pattern, family, display_name in _FAMILY_TRACK_SPECS
+        ]
 
     def get_model_list_info(self) -> dict[str, Any]:
         """Optional selector extension; fresh metadata without network I/O."""
@@ -1929,6 +1998,7 @@ class AnthropicProvider:
             "version": 1,
             "source": "provider-api",
             "request_reasoning_efforts": self._effective_request_reasoning_efforts(),
+            "family_tracks": self._family_tracks(),
             "filters_keyword": "filters",
             "filters_schema": selector_schema(),
             "default_filters": self._model_filters.as_dict(),
@@ -2195,6 +2265,10 @@ class AnthropicProvider:
         *latest* capabilities for that family so newly released models work
         out-of-the-box.
         """
+        if is_model_pattern(model_id):
+            resolved = resolve_model_pattern(model_id, _STATIC_PATTERN_FALLBACK_MODELS)
+            if resolved is not None:
+                model_id = resolved
         family = cls._detect_family(model_id)
         major, minor = cls._detect_version(model_id, family)
         version_known = (major, minor) != (0, 0)
@@ -2923,6 +2997,124 @@ class AnthropicProvider:
             jitter=self._retry_jitter,
         )
 
+    @staticmethod
+    def _resolve_model_pattern(
+        pattern: str, available_models: Sequence[str]
+    ) -> str | None:
+        """Select the best concrete model ID matching glob ``pattern``, or None."""
+        return resolve_model_pattern(pattern, available_models)
+
+    def _resolve_model_sync(self, model_id: str) -> str:
+        """Pure/synchronous resolution for glob model patterns; no network I/O.
+
+        Explicit concrete model IDs are returned untouched. Glob patterns consult:
+          1. session-pinned pattern cache (from prior async resolution)
+          2. live active models discovered by list_models()
+          3. live latest-per-family cache
+          4. static offline family backstop
+        """
+        if not is_model_pattern(model_id):
+            return model_id
+        cached = self._resolved_model_patterns.get(model_id)
+        if cached is not None:
+            return cached
+        for candidates in (
+            self._discovered_active_models,
+            tuple(self._family_latest.values()),
+            _STATIC_PATTERN_FALLBACK_MODELS,
+        ):
+            if not candidates:
+                continue
+            resolved = self._resolve_model_pattern(model_id, candidates)
+            if resolved is not None:
+                return resolved
+        return model_id
+
+    async def _resolve_model_pattern_async(self, model_id: str) -> str:
+        """Resolve a glob model pattern once per provider instance and cache it.
+
+        Concrete IDs are returned verbatim. Glob patterns fetch live models at
+        most once (reusing any prior list_models() discovery), fall back cleanly
+        to static family backstops when offline or unmatched, and pin the
+        resolved concrete ID for the lifetime of this provider instance so
+        mid-conversation preserved-thinking bindings and prompt caches stay
+        stable.
+        """
+        if not is_model_pattern(model_id):
+            return model_id
+        cached = self._resolved_model_patterns.get(model_id)
+        if cached is not None:
+            return cached
+        async with self._pattern_resolution_lock:
+            cached = self._resolved_model_patterns.get(model_id)
+            if cached is not None:
+                return cached
+            if (
+                not self._discovered_active_models
+                and not self._pattern_discovery_attempted
+            ):
+                self._pattern_discovery_attempted = True
+                try:
+                    async with asyncio.timeout(10.0):
+                        listed = await self.list_models(
+                            retry_config=self._build_retry_config(0)
+                        )
+                except Exception as e:  # noqa: BLE001 -- falls back to static backstop
+                    logger.debug(
+                        "[PROVIDER] Could not discover live models for pattern %r "
+                        "(%s: %s); falling back to static family backstops.",
+                        model_id,
+                        type(e).__name__,
+                        e,
+                    )
+                else:
+                    if not self._discovered_active_models and listed:
+                        listed_ids = tuple(
+                            m.id
+                            for m in listed
+                            if isinstance(getattr(m, "id", None), str) and m.id
+                        )
+                        if listed_ids:
+                            self._discovered_active_models = listed_ids
+                            for latest_id in latest_models(
+                                list(listed_ids), previews=False
+                            ):
+                                identity = model_identity(latest_id)
+                                if identity is not None:
+                                    self._family_latest.setdefault(
+                                        identity.family, latest_id
+                                    )
+                    if self._family_latest:
+                        self._family_latest_attempted = True
+            resolved: str | None = None
+            for candidates in (
+                self._discovered_active_models,
+                tuple(self._family_latest.values()),
+                _STATIC_PATTERN_FALLBACK_MODELS,
+            ):
+                if not candidates:
+                    continue
+                resolved = self._resolve_model_pattern(model_id, candidates)
+                if resolved is not None:
+                    break
+            if resolved is not None:
+                self._resolved_model_patterns[model_id] = resolved
+                logger.info(
+                    "[PROVIDER] Resolved model pattern %r -> %r (session-pinned)",
+                    model_id,
+                    resolved,
+                )
+                return resolved
+            logger.warning(
+                "[PROVIDER] Model pattern %r matched no available or fallback models.",
+                model_id,
+            )
+            return model_id
+
+    async def _resolve_default_model_if_pattern(self) -> str:
+        """Resolve ``self.default_model`` when configured as a family glob."""
+        return await self._resolve_model_pattern_async(self.default_model)
+
     def _resolve_fallback_model(self, family: str) -> str | None:
         """Concrete model id for a target FAMILY. Pure/synchronous by design.
 
@@ -2938,7 +3130,7 @@ class AnthropicProvider:
         """
         override = self._fallback_models.get(family)
         if override:
-            return override
+            return self._resolve_model_sync(override)
         live = self._family_latest.get(family)
         if live:
             return live
@@ -3675,9 +3867,12 @@ class AnthropicProvider:
             ChatResponse with content blocks, tool calls, usage
         """
         # Reject the effective Haiku envelope before repair, hooks, or transport.
-        raw_requested_model = str(kwargs.get("model", self.default_model))
+        configured_model = str(kwargs.get("model", self.default_model))
+        raw_requested_model = await self._resolve_model_pattern_async(configured_model)
         require_forced_tool_choice = self._request_has_forced_tool_choice(request, kwargs)
         validation_options = dict(kwargs)
+        if raw_requested_model != configured_model:
+            validation_options["model"] = raw_requested_model
         prevalidate_suppress_manual_budget = False
         if self._fallback_on_overload:
             resolved_validation_model, _ = self._resolve_effective_model(
@@ -3735,12 +3930,17 @@ class AnthropicProvider:
                 )
 
         if not self._fallback_on_overload:
-            response = await self._complete_chat_request(request, **kwargs)
+            dispatch_kwargs = (
+                {**kwargs, "model": raw_requested_model}
+                if raw_requested_model != configured_model
+                else kwargs
+            )
+            response = await self._complete_chat_request(request, **dispatch_kwargs)
             return await self._apply_refusal_fallback(
                 response,
                 request,
                 "claude-haiku-5-5" if is_haiku55 else raw_requested_model,
-                **kwargs,
+                **dispatch_kwargs,
             )
 
         requested_model = (
@@ -4226,9 +4426,10 @@ class AnthropicProvider:
 
     def _is_haiku55_request(self, options: Mapping[str, Any]) -> bool:
         """Resolve model shadowing exactly as the SDK's merged wire does."""
-        model = self.extra_request_params.get(
-            "model", options.get("model", self.default_model)
-        )
+        base_model = options.get("model", self.default_model)
+        if isinstance(base_model, str):
+            base_model = self._resolve_model_sync(base_model)
+        model = self.extra_request_params.get("model", base_model)
         extra_body = self.extra_request_params.get("extra_body")
         if isinstance(extra_body, dict):
             model = extra_body.get("model", model)
@@ -4260,7 +4461,8 @@ class AnthropicProvider:
     def _prevalidate_sonnet_computer(
         self, request: ChatRequest, options: Mapping[str, Any]
     ) -> None:
-        model = options.get("model", self.default_model)
+        raw_model = options.get("model", self.default_model)
+        model = self._resolve_model_sync(raw_model) if isinstance(raw_model, str) else raw_model
         native_history = has_native_computer_history(request.messages)
         try:
             neutral = has_neutral_computer_intent(request.tools or [])
@@ -4337,7 +4539,12 @@ class AnthropicProvider:
         prefix state only after this method has finished.
         """
         options = dict(request_options)
-        effective_model = options.get("model", self.default_model)
+        raw_model = options.get("model", self.default_model)
+        effective_model = (
+            self._resolve_model_sync(raw_model) if isinstance(raw_model, str) else raw_model
+        )
+        if effective_model != raw_model:
+            options["model"] = effective_model
         try:
             neutral_model = neutral_effective_model(
                 request.tools or [], effective_model, self.extra_request_params
@@ -5438,7 +5645,7 @@ class AnthropicProvider:
 
     def supports_native_compaction(self, *, model: str | None = None) -> bool:
         """Local qualification for signed-block creation and replay, with no discovery."""
-        target = model or self.default_model
+        target = self._resolve_model_sync(model or self.default_model)
         if type(self) is not AnthropicProvider or not _compaction.supports_model(target):
             return False
         if self._client is None and not self._api_key:
@@ -5452,21 +5659,25 @@ class AnthropicProvider:
         return _compaction.scope_for(self.client) is not None
 
     def validate_compacted_context(self, message, *, model=None):
-        target = model or self.default_model
+        target = self._resolve_model_sync(model or self.default_model)
         return self.supports_native_compaction(model=target) and _compaction.load_block(
             message, target, _compaction.scope_for(self.client)
         ) is not None
 
     def rebind_compacted_context(self, message, *, source_model, model):
-        if not _compaction.supports_model(source_model) or not self.supports_native_compaction(model=model):
+        source_target = self._resolve_model_sync(source_model)
+        target = self._resolve_model_sync(model)
+        if not _compaction.supports_model(source_target) or not self.supports_native_compaction(model=target):
             return None
         scope = _compaction.scope_for(self.client)
-        block = _compaction.load_block(message, source_model, scope)
-        return _compaction.saved_message(model, scope, block) if block else None
+        block = _compaction.load_block(message, source_target, scope)
+        return _compaction.saved_message(target, scope, block) if block else None
 
     async def compact_context(self, request: ChatRequest) -> dict[str, Any]:
         """Issue one on-demand summary against the selected Messages connection."""
-        model = request.model or self.default_model
+        model = await self._resolve_model_pattern_async(
+            request.model or self.default_model
+        )
         if not self.supports_native_compaction(model=model):
             raise NotImplementedError("Native compaction is unavailable for this Claude connection and model")
         request_caps = self._budget_capabilities_for(model) or self._get_capabilities(model)
@@ -5541,6 +5752,13 @@ class AnthropicProvider:
         native_summary = (metadata.get("purpose") == "context-compaction"
                           and type(metadata.get("native_compaction_request_context")) is bool)
         options = {"model": request.model or self.default_model} if native_summary else dict(request_options or {})
+        raw_budget_model = options.get("model", self.default_model)
+        if isinstance(raw_budget_model, str) and is_model_pattern(raw_budget_model):
+            options["model"] = (
+                self._resolve_model_sync(raw_budget_model)
+                if self._client is None and self._api_key is None
+                else await self._resolve_model_pattern_async(raw_budget_model)
+            )
         if native_summary and not self.supports_native_compaction(model=options["model"]):
             return unavailable("invalid_request")
         if has_neutral_computer_intent(request.tools or []):
@@ -5695,10 +5913,13 @@ class AnthropicProvider:
             return None
         if self._fingerprint(options) != feedback.options_fingerprint:
             return None
+        budget_model = options.get("model", self.default_model)
+        if isinstance(budget_model, str):
+            budget_model = self._resolve_model_sync(budget_model)
         caps = self._budget_capabilities_for(
             "claude-haiku-5-5"
             if self._is_haiku55_request(options)
-            else options.get("model", self.default_model)
+            else budget_model
         )
         if caps is None:
             return None
@@ -5757,7 +5978,14 @@ class AnthropicProvider:
             f"Received ChatRequest with {len(request.messages)} messages (raw={self.raw})"
         )
 
-        effective_model = kwargs.get("model", self.default_model)
+        raw_model = kwargs.get("model", self.default_model)
+        effective_model = (
+            await self._resolve_model_pattern_async(raw_model)
+            if isinstance(raw_model, str) and is_model_pattern(raw_model)
+            else raw_model
+        )
+        if effective_model != raw_model:
+            kwargs = {**kwargs, "model": effective_model}
         self._prevalidate_sonnet_computer(request, kwargs)
         if self._prevalidate_haiku55_request(
             request,

@@ -57,8 +57,9 @@ def test_filter_snapshot_and_fresh_metadata():
     values["include"].append("*")
     info = provider.get_model_list_info()
     assert set(info) == {
-        "version", "source", "request_reasoning_efforts", "filters_keyword",
-        "filters_schema", "default_filters", "unfiltered", "override",
+        "version", "source", "request_reasoning_efforts", "family_tracks",
+        "filters_keyword", "filters_schema", "default_filters", "unfiltered",
+        "override",
     }
     assert info["request_reasoning_efforts"]["claude-opus-5-6"] == [
         "low", "medium", "high", "xhigh", "max"
@@ -69,6 +70,26 @@ def test_filter_snapshot_and_fresh_metadata():
     assert info["request_reasoning_efforts"]["claude-sonnet-4-6"] == [
         "low", "medium", "high", "max"
     ]
+    assert info["family_tracks"] == [
+        {
+            "id": "claude-sonnet-*",
+            "family": "sonnet",
+            "display_name": "Latest Claude Sonnet",
+            "resolved_model": "claude-sonnet-5-6",
+        },
+        {
+            "id": "claude-opus-*",
+            "family": "opus",
+            "display_name": "Latest Claude Opus",
+            "resolved_model": "claude-opus-5-6",
+        },
+        {
+            "id": "claude-haiku-*",
+            "family": "haiku",
+            "display_name": "Latest Claude Haiku",
+            "resolved_model": "claude-haiku-5-5",
+        },
+    ]
     assert "purpose_recommendations" not in info
     assert info["source"] == "provider-api"
     assert info["override"] == "replace"
@@ -78,6 +99,8 @@ def test_filter_snapshot_and_fresh_metadata():
     info["default_filters"]["include"].append("*")
     info["filters_schema"]["properties"].clear()
     info["request_reasoning_efforts"].clear()
+    info["family_tracks"][0]["resolved_model"] = "mutated"
+    info["family_tracks"].clear()
     assert provider.get_model_list_info() == before
     assert provider._client is None
     with pytest.raises(FrozenInstanceError):
@@ -142,8 +165,16 @@ async def test_default_and_override_no_hidden_policy(wire):
     assert all(r.url.params["limit"] == "1000" for r in wire.requests)
     assert wire.requests[0].url.params.get_list("lifecycle[]") == ["active"]
     assert wire.requests[2].url.params.get_list("lifecycle[]") == ["active", "deprecated", "retired"]
-    # Policy metadata neither injects a missing Haiku nor overrides call filters.
-    assert provider.get_model_list_info() == metadata
+    # Policy metadata neither injects a missing Haiku nor overrides call filters;
+    # family_tracks reflects the live discovered sonnet model.
+    after_metadata = provider.get_model_list_info()
+    assert {k: v for k, v in after_metadata.items() if k != "family_tracks"} == {
+        k: v for k, v in metadata.items() if k != "family_tracks"
+    }
+    sonnet_track = next(
+        t for t in after_metadata["family_tracks"] if t["id"] == "claude-sonnet-*"
+    )
+    assert sonnet_track["resolved_model"] == "claude-sonnet-5-5"
     assert len(wire.requests) == 6
     assert not hasattr(provider, "discover_models")
 
