@@ -1,15 +1,21 @@
 """Pure provider-local selectors; no SDK, credentials or inference policy."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from fnmatch import fnmatchcase
 
 
 _FAMILIES = ("opus", "sonnet", "haiku", "fable")
+_GLOB_META = ("*", "?", "[")
 LIFECYCLES = ("active", "deprecated", "retired")
 _DATE = re.compile(r"-(\d{4})-?(\d{2})-?(\d{2})$")
+
+
+def is_model_pattern(model_id: str) -> bool:
+    """Return True when ``model_id`` contains glob wildcard characters."""
+    return isinstance(model_id, str) and any(ch in model_id for ch in _GLOB_META)
 
 
 def split_snapshot(model_id: str) -> tuple[str, str]:
@@ -84,6 +90,57 @@ def latest_models(ids: list[str], *, previews: bool = True) -> list[str]:
         if previews and preview and (not stable or preview[0].version > stable[0].version):
             selected.append(preview[1])
     return selected
+
+
+def _pattern_match_rank(model_id: str) -> tuple:
+    """Deterministic ranking key for glob pattern matches.
+
+    Prefers parsed Claude identities over unparsed strings, non-preview over
+    preview (a higher-version preview never outranks a stable release), highest
+    numeric version, canonical dateless aliases over ``-latest`` and dated
+    snapshots, then newest 8-digit snapshot date.
+    """
+    identity = model_identity(model_id)
+    if identity is not None:
+        return (
+            1,
+            not identity.preview,
+            identity.version,
+            identity.alias,
+            identity.snapshot,
+            -len(model_id),
+            model_id,
+        )
+    _base, snapshot = split_snapshot(model_id.casefold())
+    return (
+        0,
+        True,
+        (),
+        0 if snapshot else 2,
+        snapshot,
+        -len(model_id),
+        model_id,
+    )
+
+
+def resolve_model_pattern(
+    pattern: str, available_models: Sequence[str]
+) -> str | None:
+    """Select the highest-ranked concrete model ID matching glob ``pattern``."""
+    if not isinstance(pattern, str) or not pattern:
+        return None
+    pattern_lower = pattern.lower()
+    matches = [
+        candidate
+        for candidate in available_models
+        if isinstance(candidate, str)
+        and candidate
+        and not is_model_pattern(candidate)
+        and fnmatchcase(candidate.lower(), pattern_lower)
+    ]
+    if not matches:
+        return None
+    return max(matches, key=_pattern_match_rank)
 
 
 @dataclass(frozen=True)
