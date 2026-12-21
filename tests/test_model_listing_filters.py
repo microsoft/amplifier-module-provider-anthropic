@@ -169,11 +169,20 @@ async def test_default_and_override_no_hidden_policy(wire):
     assert wire.requests[0].url.params.get_list("lifecycle[]") == ["active"]
     assert wire.requests[2].url.params.get_list("lifecycle[]") == ["active", "deprecated", "retired"]
     # Policy metadata neither injects a missing Haiku nor overrides call filters;
-    # family_tracks reflects the live discovered sonnet model.
+    # family_tracks and pattern effort keys reflect the live discovered sonnet model.
     after_metadata = provider.get_model_list_info()
-    assert {k: v for k, v in after_metadata.items() if k != "family_tracks"} == {
-        k: v for k, v in metadata.items() if k != "family_tracks"
+    assert {
+        k: v
+        for k, v in after_metadata.items()
+        if k not in {"family_tracks", "request_reasoning_efforts"}
+    } == {
+        k: v
+        for k, v in metadata.items()
+        if k not in {"family_tracks", "request_reasoning_efforts"}
     }
+    assert "claude-sonnet-*" in after_metadata["request_reasoning_efforts"]
+    assert "claude-opus-*" not in after_metadata["request_reasoning_efforts"]
+    assert "claude-haiku-*" not in after_metadata["request_reasoning_efforts"]
     tracks_by_id = {t["id"]: t for t in after_metadata["family_tracks"]}
     assert tracks_by_id["claude-sonnet-*"] == {
         "id": "claude-sonnet-*",

@@ -3029,6 +3029,10 @@ class AnthropicProvider:
         cached = self._resolved_model_patterns.get(model_id)
         if cached is not None:
             return cached
+        if self._active_models_discovered:
+            if not self._discovered_active_models:
+                return None
+            return resolve_model_pattern(model_id, self._discovered_active_models)
         for candidates in (
             self._discovered_active_models,
             self._static_pattern_fallback_models(),
@@ -5338,6 +5342,11 @@ class AnthropicProvider:
             if isinstance(wire_model, str)
             else request_caps
         )
+        if wire_model != effective_model and not wire_caps.supports_sampling:
+            explicit_extra = self.extra_request_params or {}
+            for sampling_key in ("temperature", "top_p", "top_k"):
+                if sampling_key not in explicit_extra:
+                    params.pop(sampling_key, None)
         if (
             not wire_caps.supports_forced_tool_choice
             and isinstance(wire_choice, dict)

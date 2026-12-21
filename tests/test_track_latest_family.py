@@ -407,21 +407,56 @@ async def test_inference_discovery_ignores_non_active_entries_even_when_server_i
     api_wire: _MockAnthropicWire,
     filter_lifecycle: str,
 ) -> None:
-    # Even if the server ignores lifecycle[]=active and returns only non-active
-    # entries, inference must fall back to the static active backstop rather
-    # than pinning a retired or deprecated model.
+    # When live active discovery succeeds and finds no matching active models
+    # (even if the static fallback model itself is retired/deprecated), inference
+    # must fail closed rather than dispatching to a retired or static model.
     api_wire.model_responses.append(
-        _page("claude-sonnet-4-6", lifecycle=filter_lifecycle)
+        _page("claude-sonnet-5-6", "claude-sonnet-4-6", lifecycle=filter_lifecycle)
     )
     provider = api_wire.provider(
         "claude-sonnet-*",
         model_filters={"lifecycle": [filter_lifecycle]},
     )
 
-    await provider.complete(_request())
-    assert [req["model"] for req in api_wire.message_requests] == ["claude-sonnet-5-6"]
+    with pytest.raises(KernelInvalidRequestError) as exc_info:
+        await provider.complete(_request())
+    assert exc_info.value.retryable is False
+    assert api_wire.message_requests == []
     assert provider._discovered_active_models == ()
     assert provider._active_models_discovered is True
+    tracks = {t["id"]: t for t in provider.get_model_list_info()["family_tracks"]}
+    assert tracks["claude-sonnet-*"]["source"] == "live"
+    assert tracks["claude-sonnet-*"]["resolved_model"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"model": "claude-sonnet-*"},
+        {"extra_body": {"model": "claude-sonnet-*"}},
+    ],
+)
+async def test_model_override_pattern_strips_incompatible_sampling_params(
+    api_wire: _MockAnthropicWire,
+    override: dict,
+) -> None:
+    # Base model Sonnet 4.6 sets temperature=0.7, but resolving the override to
+    # Sonnet 5.6 (supports_sampling=False) must strip temperature before dispatch.
+    api_wire.model_responses.append(_page("claude-sonnet-5-6"))
+    provider = api_wire.provider(
+        "claude-sonnet-4-6",
+        default_temperature=0.7,
+        extra_request_params=override,
+    )
+
+    await provider.complete(_request())
+    assert len(api_wire.message_requests) == 1
+    sent = api_wire.message_requests[0]
+    assert sent["model"] == "claude-sonnet-5-6"
+    assert "temperature" not in sent
+    assert "top_p" not in sent
+    assert "top_k" not in sent
 
 
 @pytest.mark.asyncio
