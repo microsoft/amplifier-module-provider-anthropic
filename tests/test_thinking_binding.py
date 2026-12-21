@@ -54,7 +54,9 @@ def assemble(p, r, **options):
 
 
 @pytest.mark.parametrize("model", [MODEL, "claude-fable-5-1", "claude-mythos-5-2",
-    "claude-mythos-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"])
+    "claude-mythos-5-1", "claude-opus-5-6", "claude-sonnet-5-6",
+    "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+    "claude-opus-5-7", "claude-sonnet-6", "claude-fable-5-3"])
 def test_documented_models_receive_native_selective_control(model):
     params = assemble(provider(default_model=model), request())
     assert params["thinking"]["block_binding"] == DROP
@@ -62,7 +64,10 @@ def test_documented_models_receive_native_selective_control(model):
     assert BINDING_BETA in params["extra_headers"]["anthropic-beta"].split(",")
 
 
-@pytest.mark.parametrize("model", ["claude-sonnet-4-6", "claude-fable-5", "claude-fable-5-20", "claude-fable-6-1", "proxy-model"])
+@pytest.mark.parametrize("model", [
+    "claude-sonnet-4-6", "claude-opus-5", "claude-sonnet-5", "claude-fable-5",
+    "claude-haiku-4-5", "claude-opus-5-6-latest", "claude-opus-5-6-preview", "proxy-model",
+])
 def test_unverified_models_are_not_opted_into_beta(model):
     params = {"model":model}
     configure_binding(params, base_url="https://api.anthropic.com")

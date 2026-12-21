@@ -126,7 +126,7 @@ def test_numeric_discovery_and_saved_pins(filtered):
     assert {m.id for m in models} == ({"claude-haiku-5-10"} if filtered else set(ids))
     assert p._family_latest["haiku"] == "claude-haiku-5-10"
     assert p.default_model == MODEL
-    assert AnthropicProvider(api_key="offline").default_model == "claude-sonnet-5-5"
+    assert AnthropicProvider(api_key="offline").default_model == "claude-sonnet-5-6"
     assert (
         provider(default_model="claude-haiku-4-5").default_model == "claude-haiku-4-5"
     )

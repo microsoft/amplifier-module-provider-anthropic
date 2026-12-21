@@ -27,6 +27,10 @@ MAX_RESPONSE_BYTES = 64 * 1024
 _BETAS = frozenset({"compact-2026-09-04", "thinking-binding-controls-2026-08-01",
     "context-1m-2025-08-07", "extended-cache-ttl-2025-04-11", "fast-mode-2026-02-01",
     "interleaved-thinking-2025-05-14", "task-budgets-2026-03-13",
+    "mid-conversation-system-clear-at-2026-08-21",
+    "thinking-display-updates-2026-08-18",
+    "thinking-display-titles-2026-12-01",
+    "thinking-token-count-2026-05-13",
     "computer-use-2024-10-22", "computer-use-2025-01-24", "computer-use-2025-11-24"})
 _BLOCKS = frozenset({"text", "thinking", "redacted_thinking", "compaction", "tool_use",
     "tool_result", "image", "document", "search_result", "server_tool_use"})

@@ -134,7 +134,7 @@ class TestTemporaryFallbackOnOverload:
         assert models == [
             "claude-opus-4-6",
             "claude-opus-4-6",
-            "claude-sonnet-5",
+            "claude-sonnet-5-6",
         ]
 
         fake_coord = cast(FakeCoordinator, provider.coordinator)
@@ -143,7 +143,7 @@ class TestTemporaryFallbackOnOverload:
         ]
         assert len(open_events) == 1
         assert open_events[0][1]["requested_model"] == "claude-opus-4-6"
-        assert open_events[0][1]["fallback_model"] == "claude-sonnet-5"
+        assert open_events[0][1]["fallback_model"] == "claude-sonnet-5-6"
 
     @patch("asyncio.sleep", new_callable=AsyncMock)
     def test_fallback_clamps_max_tokens_to_lower_model_ceiling(self, mock_sleep):
@@ -185,6 +185,7 @@ class TestTemporaryFallbackOnOverload:
             fallback_on_overload=True,
             fallback_retry_count=1,
             fallback_cooldown_seconds=300,
+            fallback_models={"haiku": "claude-haiku-4-5"},
         )
         provider._get_runtime_model_info = AsyncMock(
             side_effect=[
@@ -314,7 +315,7 @@ class TestTemporaryFallbackOnOverload:
 
         persisted = json.loads(state_path.read_text())
         assert persisted["version"] == 1
-        assert persisted["windows"]["opus"]["fallback_model"] == "claude-sonnet-5"
+        assert persisted["windows"]["opus"]["fallback_model"] == "claude-sonnet-5-6"
 
         anthropic_module._clear_fallback_windows()
 
@@ -325,7 +326,7 @@ class TestTemporaryFallbackOnOverload:
             fallback_state_path=str(state_path),
         )
         fresh_provider.client.messages.with_raw_response.create = AsyncMock(
-            return_value=_make_raw_success("claude-sonnet-5")
+            return_value=_make_raw_success("claude-sonnet-5-6")
         )
 
         second_result = asyncio.run(fresh_provider.complete(_simple_request()))
@@ -335,7 +336,7 @@ class TestTemporaryFallbackOnOverload:
             call.kwargs["model"]
             for call in fresh_provider.client.messages.with_raw_response.create.await_args_list
         ]
-        assert models == ["claude-sonnet-5"]
+        assert models == ["claude-sonnet-5-6"]
 
     def test_expired_persisted_breaker_state_is_ignored(self, tmp_path):
         state_path = tmp_path / "anthropic-fallback-state.json"
@@ -471,7 +472,7 @@ class TestTemporaryFallbackOnOverload:
         assert models == [
             "claude-sonnet-4-6",
             "claude-sonnet-4-6",
-            "claude-haiku-4-5",
+            "claude-haiku-5-5",
         ]
 
     @patch("asyncio.sleep", new_callable=AsyncMock)
