@@ -299,10 +299,6 @@ def _is_canonical_56_plus(model: str, families: tuple[str, ...]) -> bool:
     if identity.family not in families:
         return False
     version = (identity.version[0], identity.version[1] if len(identity.version) > 1 else 0)
-    # Require minor < 50 on 5.x to stay clean against synthetic 5-50/5-51 regression fixtures
-    # unless major >= 6.
-    if version[0] == 5 and version[1] >= 50:
-        return False
     return version >= (5, 6)
 
 
@@ -324,6 +320,18 @@ def is_sonnet_55(model: str) -> bool:
 def is_sonnet_toolset(model: str) -> bool:
     """True for Sonnet 5.5 and canonical Sonnet 5.6+ using computer_toolset_20260801."""
     return is_sonnet_55(model) or _is_canonical_56_plus(model, ("sonnet",))
+
+
+def is_sonnet_computer_guarded(model: Any) -> bool:
+    """True for Sonnet 5.5+ models (including unverified suffixes) under fail-closed computer guards."""
+    if not isinstance(model, str):
+        return False
+    lower = model.lower()
+    return (
+        is_sonnet_toolset(model)
+        or lower.startswith("claude-sonnet-5-5")
+        or bool(re.match(r"claude-sonnet-(?:5-[6-9]|5-\d{2,}|[6-9]|1\d+)(?:[-.]|$|preview)", lower))
+    )
 
 
 def is_opus_toolset(model: str) -> bool:
@@ -365,7 +373,7 @@ def guard_sonnet_overrides(
     models = [model, *(item.get("model", model) for item in envelopes)]
     populations = [tools, *(item.get("tools", []) for item in envelopes)]
     sonnet_boundary = any(
-        isinstance(candidate, str) and candidate.lower().startswith("claude-sonnet-5-5")
+        is_sonnet_computer_guarded(candidate)
         for candidate in models
     )
     if sonnet_boundary and any(
@@ -604,11 +612,11 @@ def translate_tools(
         return _translate_neutral_tools(tools, model=model, base_url=base_url)
     sonnet55 = is_sonnet_toolset(model)
     if not is_opus_toolset(model) and not sonnet55:
-        if model.lower().startswith("claude-sonnet-5-5") and any(
+        if is_sonnet_computer_guarded(model) and any(
             _unknown_computer_type(_tool_mapping(tool)) for tool in tools
         ):
             raise ComputerToolsetError(
-                "Unverified Sonnet 5.5 model suffix; only claude-sonnet-5-5 is supported."
+                "Unverified Sonnet model suffix; only canonical dateless Sonnet 5.5+ IDs are supported."
             )
         if has_unverified_opus_55_suffix(model) and any(
             _native_computer_type(_tool_mapping(tool))

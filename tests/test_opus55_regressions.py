@@ -177,7 +177,6 @@ def test_opus55_native_computer_sets_single_action_auto_without_mutating_caller(
 @pytest.mark.parametrize(
     "model",
     [
-        "claude-opus-5-50",
         "claude-opus-5-51-20260901",
         "claude-opus-5-5preview",
     ],
@@ -188,6 +187,15 @@ def test_only_exact_opus55_aliases_enable_native_computer_adapter(model: str) ->
         model=model,
     )
     assert params["tools"][0]["type"] == "computer_20251124"
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-opus-5-50"])
+def test_canonical_opus_56_plus_enables_native_computer_adapter(model: str) -> None:
+    params = _assemble(
+        _request(model=model, tools=[_native_computer()]),
+        model=model,
+    )
+    assert params["tools"][0]["type"] == "computer_toolset_20260801"
 
 
 @pytest.mark.parametrize(

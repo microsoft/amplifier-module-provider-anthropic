@@ -270,7 +270,6 @@ _FAST_ELIGIBLE_MODELS: set[str] = {
     "claude-opus-4-8",
     "claude-opus-5",
     "claude-opus-5-5",
-    "claude-opus-5-6",
     "claude-fable-5-2",
 }
 

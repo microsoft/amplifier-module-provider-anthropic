@@ -115,6 +115,7 @@ from ._computer_toolset import (
     is_opus_55,
     is_opus_toolset,
     is_sonnet_55,
+    is_sonnet_computer_guarded,
     is_sonnet_toolset,
     native_wire_tool_use,
     neutral_effective_model,
@@ -127,6 +128,7 @@ from ._thinking import (
     PROVENANCE_KEY,
     configure_binding,
     input_transformations,
+    is_first_party_endpoint,
     is_foreign,
     supports_binding,
 )
@@ -775,7 +777,6 @@ class _RuntimeModelInfo:
     supports_thinking_between_tools: bool | None = None
     supports_effort: bool | None = None
     supported_efforts: tuple[str, ...] | None = None
-    supports_compaction: bool | None = None
 
 
 @dataclass
@@ -1560,6 +1561,7 @@ class AnthropicProvider:
         )
         self._last_fallback_state_read: float = 0.0
         self._runtime_model_info_cache: dict[str, _RuntimeModelInfo | None] = {}
+        self._listed_reasoning_efforts: dict[str, list[str]] = {}
 
         # Track tool call IDs that have been repaired with synthetic results.
         # This prevents infinite loops when the same missing tool results are
@@ -1651,10 +1653,11 @@ class AnthropicProvider:
                     # comment in __init__ for the full C-01/C-02 rationale.
                     default="false",
                     requires_model=True,  # Shown after model selection
-                    # Show for all 1M-capable Claude families: Opus/Sonnet 4.6+,
-                    # Haiku 5.5+, Fable/Mythos. Excludes Haiku 3/4.5 and Opus/Sonnet <=4.5.
+                    # Show for all 1M-capable models (including Haiku 5.5+, two-digit
+                    # versions like haiku-5-10, and custom/proxy IDs); hide only legacy
+                    # Haiku models (< 5.5).
                     show_when={
-                        "default_model": "matches:claude-(?:(?:opus|sonnet)-(?:4-[6-9]|[5-9])|haiku-(?:5-[5-9]|[6-9])|fable-|mythos-)"
+                        "default_model": "matches:^(?!.*claude-haiku-(?:[1-4]|5-[0-4])(?:[-.]|$))(?!.*claude-3-.*haiku)"
                     },
                 ),
                 ConfigField(
@@ -1856,6 +1859,10 @@ class AnthropicProvider:
         for model_id in latest_models(active_ids, previews=False):
             identity = model_identity(model_id)
             self._family_latest[identity.family] = model_id
+        for model, _stage in entries:
+            efforts = (model.defaults or {}).get("supported_reasoning_efforts")
+            if isinstance(efforts, list):
+                self._listed_reasoning_efforts[model.id] = list(efforts)
         selected = set(selector.select([model.id for model in models]))
         return sorted(
             (model for model in models if model.id in selected),
@@ -1897,12 +1904,31 @@ class AnthropicProvider:
             if (caps := cls._get_capabilities(model_id)).supports_output_config
         }
 
+    def _effective_request_reasoning_efforts(self) -> dict[str, list[str]]:
+        """Merge validated runtime effort declarations onto static model effort bounds."""
+        efforts = self._request_reasoning_efforts()
+        for model_id, listed_efforts in self._listed_reasoning_efforts.items():
+            efforts[model_id] = list(listed_efforts)
+        for model_id, runtime_info in self._runtime_model_info_cache.items():
+            if runtime_info is None:
+                continue
+            if runtime_info.supports_effort is False:
+                efforts[model_id] = []
+            elif runtime_info.supported_efforts is not None:
+                efforts[model_id] = list(runtime_info.supported_efforts)
+            elif runtime_info.supports_effort is True and model_id not in efforts:
+                if model_identity(model_id) is not None:
+                    efforts[model_id] = list(
+                        self._get_capabilities(model_id).supported_efforts
+                    )
+        return efforts
+
     def get_model_list_info(self) -> dict[str, Any]:
         """Optional selector extension; fresh metadata without network I/O."""
         return {
             "version": 1,
             "source": "provider-api",
-            "request_reasoning_efforts": self._request_reasoning_efforts(),
+            "request_reasoning_efforts": self._effective_request_reasoning_efforts(),
             "filters_keyword": "filters",
             "filters_schema": selector_schema(),
             "default_filters": self._model_filters.as_dict(),
@@ -1913,21 +1939,30 @@ class AnthropicProvider:
     def _model_info(self, raw_model: Any, display_name: str) -> ModelInfo:
         """Map an API model without consulting or updating inventory caches."""
         model_id = raw_model.id
+        runtime_info = self._extract_runtime_model_info(raw_model)
         if model_identity(model_id) is None:
             # ModelInfo requires integers: 0 explicitly denotes unknown, not a
-            # usable budget. Never infer Sonnet capabilities for opaque API IDs.
+            # usable budget. Never infer Sonnet capabilities for opaque API IDs,
+            # but honor explicit Models API effort declarations when present.
             def known_limit(name: str) -> int:
                 value = getattr(raw_model, name, None)
                 return value if type(value) is int and value > 0 else 0
+            unknown_defaults: dict[str, Any] = {}
+            if runtime_info.supports_effort is False:
+                unknown_defaults["supported_reasoning_efforts"] = []
+            elif runtime_info.supported_efforts is not None:
+                unknown_defaults["supported_reasoning_efforts"] = list(
+                    runtime_info.supported_efforts
+                )
             return ModelInfo(
                 id=model_id, display_name=display_name,
                 context_window=known_limit("max_input_tokens"),
                 max_output_tokens=known_limit("max_tokens"),
-                capabilities=[], defaults={},
+                capabilities=[], defaults=unknown_defaults,
             )
         caps = self._apply_runtime_capability_overrides(
             self._get_capabilities(model_id),
-            self._extract_runtime_model_info(raw_model),
+            runtime_info,
         )
         has_1m = self._enable_1m_context and caps.supports_1m
         context_window = (
@@ -1943,7 +1978,13 @@ class AnthropicProvider:
             "temperature": 0.7 if caps.supports_sampling else None,
             "max_tokens": caps.max_output_tokens,
         }
-        if caps.supports_output_config and caps.supported_efforts:
+        if runtime_info.supports_effort is False:
+            model_defaults["supported_reasoning_efforts"] = []
+        elif runtime_info.supported_efforts is not None:
+            model_defaults["supported_reasoning_efforts"] = list(
+                runtime_info.supported_efforts
+            )
+        elif caps.supports_output_config and caps.supported_efforts:
             model_defaults["supported_reasoning_efforts"] = list(caps.supported_efforts)
         metadata = pricing_metadata(model_id)
         # Old Core versions lack Pricing. Keep import/mount compatibility and
@@ -2109,16 +2150,16 @@ class AnthropicProvider:
         """
         model_lower = model_id.lower()
 
-        # Prefer family-MAJOR-MINOR where MINOR is a short semantic version part,
-        # not a snapshot suffix like 20250514.
-        pattern = rf"{family}-(\d+)-(\d{{1,2}})(?:-|$)"
+        # Prefer family-MAJOR-MINOR where both parts are short semantic version
+        # integers (1-2 digits), never an 8-digit snapshot date like 20241022.
+        pattern = rf"{family}-(\d{{1,2}})-(\d{{1,2}})(?:-|$)"
         match = re.search(pattern, model_lower)
         if match:
             return int(match.group(1)), int(match.group(2))
 
         # Fallback for ids like claude-sonnet-4-20250514 where only the major
         # semantic version is present before the snapshot date.
-        major_only_pattern = rf"{family}-(\d+)(?:-|$)"
+        major_only_pattern = rf"{family}-(\d{{1,2}})(?:-|$)"
         match = re.search(major_only_pattern, model_lower)
         if match:
             return int(match.group(1)), 0
@@ -2244,7 +2285,7 @@ class AnthropicProvider:
             is_48_plus = not version_known or (major, minor) >= (4, 8)
             is_5_plus = not version_known or (major, minor) >= (5, 0)
             is_55_only = (major, minor) == (5, 5)
-            is_55_plus = not version_known or (major, minor) >= (5, 5)
+            strict_55_plus = version_known and (major, minor) >= (5, 5)
             is_56_exact = version_known and (major, minor) == (5, 6)
             native_toolset_supported = is_opus_toolset(model_id)
             # Computer-use wire type, live-probed against api.anthropic.com
@@ -2323,10 +2364,10 @@ class AnthropicProvider:
                 supports_inline_system=is_48_plus,
                 default_thinking_budget=64000 if is_46_plus else 32000,
                 # Opus 5.5+ has mandatory adaptive thinking, so `extended_thinking: false`
-                # cannot disable it. Unlike Fable/Mythos the provider deliberately sends
-                # the accepted adaptive-thinking form, hence requires_adaptive_thinking.
-                requires_adaptive_thinking=is_55_plus,
-                supports_forced_tool_choice=not is_55_plus,
+                # cannot disable it. Gate restrictive wire flags on known versions so
+                # unrecognized/latest/legacy Opus IDs keep forced tool_choice and optional thinking.
+                requires_adaptive_thinking=strict_55_plus,
+                supports_forced_tool_choice=not strict_55_plus,
                 supports_native_computer_use=computer_use_tool_type is not None,
                 computer_use_tool_type=computer_use_tool_type,
                 # Non-monotonic by design -- 4.6->4096, 4.7->2048, 4.8->1024,
@@ -2371,8 +2412,7 @@ class AnthropicProvider:
             # Sonnet 5 also accepts the "max" effort tier (confirmed 2026-07-20);
             # it has no Opus-only fast mode.
             is_5_plus = not version_known or (major, minor) >= (5, 0)
-            is_55_plus = not version_known or (major, minor) >= (5, 5)
-            is_56_plus = not version_known or (major, minor) >= (5, 6)
+            strict_56_plus = version_known and (major, minor) >= (5, 6)
             # Computer-use wire type, live-probed 2026-08-03 (same method as opus,
             # above):
             #   claude-sonnet-4-5-20250929 + computer_20250124 -> 200
@@ -2386,7 +2426,7 @@ class AnthropicProvider:
             # (4.5) rather than extrapolated down to match opus's threshold.
             if is_sonnet_toolset(model_id):
                 computer_use_tool_type = "computer_toolset_20260801"
-            elif model_id.lower().startswith("claude-sonnet-5-5"):
+            elif is_sonnet_computer_guarded(model_id):
                 computer_use_tool_type = None
             elif is_46_plus:
                 computer_use_tool_type = "computer_20251124"
@@ -2438,16 +2478,18 @@ class AnthropicProvider:
                     if is_46_plus
                     else ("low", "medium", "high")
                 ),
-                supports_inline_system=is_55_plus,
+                supports_inline_system=strict_56_plus,
                 # Sonnet 5.6+ makes adaptive thinking always-on (rejects
                 # thinking.type="disabled" and "between_tools") and rejects
-                # forced tool_choice ("any"/"tool").
-                requires_adaptive_thinking=is_56_plus,
-                supports_forced_tool_choice=not is_56_plus,
+                # forced tool_choice ("any"/"tool"). Gate restrictive wire flags
+                # on known versions so unrecognized/latest/legacy IDs keep
+                # forced tool_choice and optional thinking.
+                requires_adaptive_thinking=strict_56_plus,
+                supports_forced_tool_choice=not strict_56_plus,
                 default_thinking_budget=32000,
                 supports_native_computer_use=computer_use_tool_type is not None,
                 computer_use_tool_type=computer_use_tool_type,
-                min_cacheable_tokens=512 if is_55_plus else 1024,
+                min_cacheable_tokens=512 if strict_56_plus else 1024,
                 capability_tags=(
                     "tools",
                     "thinking",
@@ -2472,7 +2514,6 @@ class AnthropicProvider:
                     supports_sampling=False,
                     thinking_display_required=True,
                     supported_efforts=("low", "medium", "high", "xhigh", "max"),
-                    supports_inline_system=True,
                     supports_native_computer_use=True,
                     computer_use_tool_type="computer_toolset_20260801",
                     min_cacheable_tokens=512,
@@ -2552,11 +2593,20 @@ class AnthropicProvider:
     @classmethod
     def _extract_runtime_model_info(cls, model_info: Any) -> _RuntimeModelInfo:
         """Extract request-relevant metadata from a Models API response."""
-        effort_levels = tuple(
-            level
+        effort_levels_declared = any(
+            cls._capability_supported(model_info, "capabilities", "effort", level)
+            is not None
             for level in ("low", "medium", "high", "xhigh", "max")
-            if cls._capability_supported(model_info, "capabilities", "effort", level)
-            is True
+        )
+        effort_levels = (
+            tuple(
+                level
+                for level in ("low", "medium", "high", "xhigh", "max")
+                if cls._capability_supported(model_info, "capabilities", "effort", level)
+                is True
+            )
+            if effort_levels_declared
+            else None
         )
         return _RuntimeModelInfo(
             max_input_tokens=cls._positive_int_or_none(
@@ -2583,10 +2633,7 @@ class AnthropicProvider:
             supports_effort=cls._capability_supported(
                 model_info, "capabilities", "effort"
             ),
-            supported_efforts=effort_levels or None,
-            supports_compaction=cls._capability_supported(
-                model_info, "capabilities", "compaction"
-            ),
+            supported_efforts=effort_levels,
         )
 
     @classmethod
@@ -2621,13 +2668,17 @@ class AnthropicProvider:
             else base_caps.supports_output_config
         )
         supported_efforts = (
-            runtime_info.supported_efforts
-            if runtime_info.supported_efforts
+            ()
+            if supports_output_config is False
+            else runtime_info.supported_efforts
+            if runtime_info.supported_efforts is not None
             else base_caps.supported_efforts
         )
         # When Anthropic's Models API explicitly declares that adaptive thinking
         # is supported while BOTH disabled and between_tools are unsupported,
         # thinking is mandatory on the model even before static tables know it.
+        # Conversely, explicit API declarations that adaptive is unsupported or
+        # disabled is supported override static assumptions.
         requires_adaptive_thinking = base_caps.requires_adaptive_thinking
         if (
             supports_adaptive_thinking
@@ -2636,6 +2687,11 @@ class AnthropicProvider:
             and not base_caps.thinking_always_on
         ):
             requires_adaptive_thinking = True
+        elif (
+            runtime_info.supports_adaptive_thinking is False
+            or runtime_info.supports_thinking_disabled is True
+        ):
+            requires_adaptive_thinking = False
 
         if supports_thinking and "thinking" not in capability_tags:
             capability_tags.append("thinking")
@@ -2911,7 +2967,29 @@ class AnthropicProvider:
                 e,
             )
 
-    def _fallback_target_for_model(self, model_id: str) -> str | None:
+    def _request_has_forced_tool_choice(
+        self, request: ChatRequest, options: Mapping[str, Any]
+    ) -> bool:
+        """Return True when the effective request forces a tool call (required/any/tool)."""
+        extra_body = self.extra_request_params.get("extra_body")
+        choice: Any = None
+        if isinstance(extra_body, dict) and "tool_choice" in extra_body:
+            choice = extra_body["tool_choice"]
+        elif "tool_choice" in self.extra_request_params:
+            choice = self.extra_request_params["tool_choice"]
+        elif options.get("tool_choice") is not None:
+            choice = options["tool_choice"]
+        else:
+            choice = getattr(request, "tool_choice", None)
+        if isinstance(choice, str):
+            return choice in {"required", "any"}
+        if isinstance(choice, dict):
+            return choice.get("type") in {"any", "tool"}
+        return False
+
+    def _fallback_target_for_model(
+        self, model_id: str, *, require_forced_tool_choice: bool = False
+    ) -> str | None:
         """Return the next lower-tier model on the fallback ladder, or None.
 
         Walks _FALLBACK_NEXT_FAMILY downward from the model's own family,
@@ -2950,6 +3028,17 @@ class AnthropicProvider:
                     target,
                 )
                 continue  # was: return None
+            if (
+                require_forced_tool_choice
+                and not self._get_capabilities(target).supports_forced_tool_choice
+            ):
+                logger.info(
+                    "[PROVIDER] Skipping fallback target %s -> %s "
+                    "(target does not support forced tool_choice)",
+                    model_id,
+                    target,
+                )
+                continue
             return target
 
         return None
@@ -3037,7 +3126,7 @@ class AnthropicProvider:
         return isinstance(error, KernelProviderUnavailableError) and status_code == 529
 
     def _resolve_effective_model(
-        self, requested_model: str
+        self, requested_model: str, *, require_forced_tool_choice: bool = False
     ) -> tuple[str, list[tuple[str, _FallbackWindow]]]:
         """Apply any active overload fallback windows to the requested model."""
         self._read_shared_fallback_state()
@@ -3055,8 +3144,20 @@ class AnthropicProvider:
             if window is None or window.fallback_model == effective_model:
                 break
 
+            candidate = window.fallback_model
+            if (
+                require_forced_tool_choice
+                and not self._get_capabilities(candidate).supports_forced_tool_choice
+            ):
+                compatible = self._fallback_target_for_model(
+                    candidate, require_forced_tool_choice=True
+                )
+                if not compatible:
+                    break
+                candidate = compatible
+
             active_windows.append((family, window))
-            effective_model = window.fallback_model
+            effective_model = candidate
 
         return effective_model, active_windows
 
@@ -3098,10 +3199,16 @@ class AnthropicProvider:
         await self._emit_provider_event(PROVIDER_FALLBACK_ACTIVE, payload)
 
     async def _open_fallback_window(
-        self, attempted_model: str, error: KernelLLMError
+        self,
+        attempted_model: str,
+        error: KernelLLMError,
+        *,
+        require_forced_tool_choice: bool = False,
     ) -> bool:
         """Open a temporary downgrade window for the attempted model family."""
-        fallback_model = self._fallback_target_for_model(attempted_model)
+        fallback_model = self._fallback_target_for_model(
+            attempted_model, require_forced_tool_choice=require_forced_tool_choice
+        )
         if not fallback_model:
             return False
 
@@ -3521,6 +3628,15 @@ class AnthropicProvider:
         fallback_model = self._refusal_fallback_target(effective_model)
         if fallback_model is None:
             return response
+        if (
+            self._request_has_forced_tool_choice(request, complete_kwargs)
+            and not self._get_capabilities(fallback_model).supports_forced_tool_choice
+        ):
+            fallback_model = self._fallback_target_for_model(
+                fallback_model, require_forced_tool_choice=True
+            )
+            if fallback_model is None:
+                return response
 
         logger.warning(
             "[PROVIDER] %s refused; retrying once with fallback model %s",
@@ -3530,12 +3646,22 @@ class AnthropicProvider:
 
         fallback_kwargs = dict(complete_kwargs)
         fallback_kwargs["model"] = fallback_model
+        suppress_manual_budget = (
+            fallback_model != effective_model
+            and not self._get_capabilities(fallback_model).supports_manual_thinking
+        )
+        if suppress_manual_budget:
+            fallback_kwargs.pop("thinking_budget_tokens", None)
         fallback_request = (
             request.model_copy(deep=True)
             if supports_binding(fallback_model, self._effective_base_url)
             else self._strip_thinking_blocks(request)
         )
-        return await self._complete_chat_request(fallback_request, **fallback_kwargs)
+        return await self._complete_chat_request(
+            fallback_request,
+            _suppress_manual_thinking_budget=suppress_manual_budget,
+            **fallback_kwargs,
+        )
 
     async def complete(self, request: ChatRequest, **kwargs) -> ChatResponse:
         """
@@ -3549,12 +3675,27 @@ class AnthropicProvider:
             ChatResponse with content blocks, tool calls, usage
         """
         # Reject the effective Haiku envelope before repair, hooks, or transport.
+        raw_requested_model = str(kwargs.get("model", self.default_model))
+        require_forced_tool_choice = self._request_has_forced_tool_choice(request, kwargs)
         validation_options = dict(kwargs)
+        prevalidate_suppress_manual_budget = False
         if self._fallback_on_overload:
-            validation_options["model"], _ = self._resolve_effective_model(
-                str(kwargs.get("model", self.default_model))
+            resolved_validation_model, _ = self._resolve_effective_model(
+                raw_requested_model,
+                require_forced_tool_choice=require_forced_tool_choice,
             )
-        is_haiku55 = self._prevalidate_haiku55_request(request, validation_options)
+            validation_options["model"] = resolved_validation_model
+            if (
+                resolved_validation_model != raw_requested_model
+                and not self._get_capabilities(resolved_validation_model).supports_manual_thinking
+            ):
+                validation_options.pop("thinking_budget_tokens", None)
+                prevalidate_suppress_manual_budget = True
+        is_haiku55 = self._prevalidate_haiku55_request(
+            request,
+            validation_options,
+            suppress_manual_thinking_budget=prevalidate_suppress_manual_budget,
+        )
         self._prevalidate_sonnet_computer(request, validation_options)
         if has_neutral_computer_intent(request.tools or []):
             # Legacy repair mutates its input; neutral transport owns only a copy.
@@ -3598,23 +3739,22 @@ class AnthropicProvider:
             return await self._apply_refusal_fallback(
                 response,
                 request,
-                "claude-haiku-5-5"
-                if is_haiku55
-                else str(kwargs.get("model", self.default_model)),
+                "claude-haiku-5-5" if is_haiku55 else raw_requested_model,
                 **kwargs,
             )
 
         requested_model = (
             "claude-haiku-5-5"
-            if is_haiku55
-            else str(kwargs.get("model", self.default_model))
+            if is_haiku55 and not prevalidate_suppress_manual_budget
+            else raw_requested_model
         )
         attempted_models: set[str] = set()
         full_retry_budget_used: set[str] = set()
 
         while True:
             effective_model, active_windows = self._resolve_effective_model(
-                requested_model
+                requested_model,
+                require_forced_tool_choice=require_forced_tool_choice,
             )
 
             # Guard against misconfigured fallback cycles.
@@ -3633,15 +3773,18 @@ class AnthropicProvider:
 
             current_kwargs = dict(kwargs)
             current_kwargs["model"] = effective_model
-            if (
+            suppress_manual_budget = (
                 effective_model != requested_model
-                and "thinking_budget_tokens" in current_kwargs
                 and not self._get_capabilities(effective_model).supports_manual_thinking
-            ):
+            )
+            if suppress_manual_budget:
                 current_kwargs.pop("thinking_budget_tokens", None)
 
             fallback_target = (
-                self._fallback_target_for_model(effective_model)
+                self._fallback_target_for_model(
+                    effective_model,
+                    require_forced_tool_choice=require_forced_tool_choice,
+                )
                 if self._fallback_on_overload
                 else None
             )
@@ -3662,6 +3805,7 @@ class AnthropicProvider:
                     request,
                     retry_config=retry_config,
                     _overflow_request_options=kwargs if is_haiku55 else None,
+                    _suppress_manual_thinking_budget=suppress_manual_budget,
                     **current_kwargs,
                 )
             except KernelLLMError as e:
@@ -3683,7 +3827,11 @@ class AnthropicProvider:
                 ):
                     raise
 
-                if not await self._open_fallback_window(effective_model, e):
+                if not await self._open_fallback_window(
+                    effective_model,
+                    e,
+                    require_forced_tool_choice=require_forced_tool_choice,
+                ):
                     raise
             else:
                 return await self._apply_refusal_fallback(
@@ -3975,6 +4123,7 @@ class AnthropicProvider:
         options: Mapping[str, Any],
         *,
         native_computer_adapter: NativeComputerAdapter | None = None,
+        suppress_manual_thinking_budget: bool = False,
     ) -> None:
         """Validate the final effective wire, including expert extra_body overrides.
 
@@ -3994,16 +4143,19 @@ class AnthropicProvider:
                 status_code=400,
             )
 
-        for source in (self.config, options):
-            if source.get("thinking_budget_tokens") is not None:
-                fail(
-                    "thinking_budget_tokens is unsupported; remove the manual budget and use effort."
-                )
+        if not suppress_manual_thinking_budget:
+            for source in (self.config, options):
+                if source.get("thinking_budget_tokens") is not None:
+                    fail(
+                        "thinking_budget_tokens is unsupported; remove the manual budget and use effort."
+                    )
         if "budget_tokens" in wire:
             fail(
                 "budget_tokens is unsupported; remove the manual budget and use effort."
             )
         requested_type = options.get("thinking_type", self.config.get("thinking_type"))
+        if suppress_manual_thinking_budget and requested_type == "enabled":
+            requested_type = None
         if requested_type is not None and requested_type not in {
             "adaptive",
             "disabled",
@@ -4083,7 +4235,11 @@ class AnthropicProvider:
         return model == "claude-haiku-5-5"
 
     def _prevalidate_haiku55_request(
-        self, request: ChatRequest, options: Mapping[str, Any]
+        self,
+        request: ChatRequest,
+        options: Mapping[str, Any],
+        *,
+        suppress_manual_thinking_budget: bool = False,
     ) -> bool:
         """Reuse the sole assembler/validator without client or state commits."""
         if not self._is_haiku55_request(options):
@@ -4097,6 +4253,7 @@ class AnthropicProvider:
             request_options=options,
             request_caps=caps,
             repair_tool_results=False,
+            suppress_manual_thinking_budget=suppress_manual_thinking_budget,
         )
         return True
 
@@ -4120,11 +4277,7 @@ class AnthropicProvider:
                 translate_tools(
                     request.tools or [], model=model, base_url=self._effective_base_url
                 )
-                if neutral
-                or (
-                    isinstance(model, str)
-                    and model.lower().startswith("claude-sonnet-5-5")
-                )
+                if neutral or is_sonnet_computer_guarded(model)
                 else ([], None)
             )
         except ComputerToolsetError as exc:
@@ -4135,11 +4288,7 @@ class AnthropicProvider:
             neutral
             or adapter is not None
             or native_history
-            or (
-                isinstance(model, str)
-                and model.lower().startswith("claude-sonnet-5-5")
-                and native_history
-            )
+            or (is_sonnet_computer_guarded(model) and native_history)
         ):
             self._assemble_request_params(
                 request,
@@ -4162,6 +4311,13 @@ class AnthropicProvider:
             ]
             request.messages[msg_idx + 1 : msg_idx + 1] = synthetics
 
+    def _is_streaming_request(self, request: ChatRequest) -> bool:
+        """Return True when this request will be dispatched over the streaming API."""
+        metadata = getattr(request, "metadata", None)
+        if isinstance(metadata, dict) and metadata.get("stream") is False:
+            return False
+        return bool(self.use_streaming)
+
     def _assemble_request_params(
         self,
         request: ChatRequest,
@@ -4171,6 +4327,7 @@ class AnthropicProvider:
         prefix_state: OrderedDict[str, tuple[list[str], int | None]] | None = None,
         emit_diagnostics: bool = False,
         repair_tool_results: bool = True,
+        suppress_manual_thinking_budget: bool = False,
     ) -> _RequestAssembly | None:
         """Synchronously assemble the sole Anthropic wire representation.
 
@@ -4198,11 +4355,12 @@ class AnthropicProvider:
         if self._is_haiku55_request(options):
             # Expert model overrides must use Haiku controls, not the original
             # model's sampling/manual-thinking defaults.
-            effective_model = options["model"] = "claude-haiku-5-5"
-            request_caps = self._apply_runtime_capability_overrides(
-                self._get_capabilities(effective_model),
-                self._runtime_model_info_cache.get(effective_model),
-            )
+            if effective_model != "claude-haiku-5-5":
+                effective_model = options["model"] = "claude-haiku-5-5"
+                request_caps = self._apply_runtime_capability_overrides(
+                    self._get_capabilities(effective_model),
+                    self._runtime_model_info_cache.get(effective_model),
+                )
             if repair_tool_results:
                 missing = self._find_missing_tool_results(
                     request.messages, include_repaired=True, include_compatibility=True
@@ -4218,6 +4376,7 @@ class AnthropicProvider:
                         if prefix_state is not None
                         else None,
                         repair_tool_results=False,
+                        suppress_manual_thinking_budget=suppress_manual_thinking_budget,
                     )
                     request = request.model_copy(deep=True)
                     self._insert_synthetic_tool_results(request, missing)
@@ -4237,14 +4396,14 @@ class AnthropicProvider:
             )
             if (
                 (
-                    effective_model.lower().startswith("claude-sonnet-5-5")
+                    is_sonnet_computer_guarded(effective_model)
                     or has_neutral_computer_intent(request.tools or [])
                 )
                 and native_computer_adapter is None
                 and has_native_computer_history(request.messages)
             ):
                 raise ComputerToolsetError(
-                    "Sonnet 5.5 native computer history requires a matching declaration."
+                    "Sonnet native computer history requires a matching declaration."
                 )
         except ComputerToolsetError as exc:
             raise KernelInvalidRequestError(
@@ -4550,16 +4709,17 @@ class AnthropicProvider:
                 thinking_enabled = True
         requested_budget_source: str | None = None
         requested_budget_raw: Any = None
-        if options.get("thinking_budget_tokens") is not None:
-            requested_budget_source, requested_budget_raw = (
-                "kwargs",
-                options["thinking_budget_tokens"],
-            )
-        elif self.config.get("thinking_budget_tokens") is not None:
-            requested_budget_source, requested_budget_raw = (
-                "config",
-                self.config["thinking_budget_tokens"],
-            )
+        if not suppress_manual_thinking_budget:
+            if options.get("thinking_budget_tokens") is not None:
+                requested_budget_source, requested_budget_raw = (
+                    "kwargs",
+                    options["thinking_budget_tokens"],
+                )
+            elif self.config.get("thinking_budget_tokens") is not None:
+                requested_budget_source, requested_budget_raw = (
+                    "config",
+                    self.config["thinking_budget_tokens"],
+                )
         requested_budget: int | None = None
         if requested_budget_source is not None:
             try:
@@ -4861,11 +5021,14 @@ class AnthropicProvider:
                 "anthropic-beta": ",".join(headers),
             }
         self._merge_extra_request_params(params, emit_warnings=emit_diagnostics)
-        # extra_body shadows typed SDK fields, including model and tool_choice.
-        # Enforce supports_forced_tool_choice against the final wire model so
-        # Fable 5.2+, Opus 5.5+, Sonnet 5.6+, and future models all share one rule.
-        wire_extra = params.get("extra_body") or {}
+        # extra_body shadows typed SDK fields, including model, tool_choice,
+        # thinking, and speed. Enforce model wire constraints against the final
+        # wire model so Fable 5.2+, Opus 5.5+, Sonnet 5.6+, and future models
+        # all share one post-merge validation path.
+        raw_wire_extra = params.get("extra_body")
+        wire_extra = raw_wire_extra if isinstance(raw_wire_extra, dict) else {}
         wire_model = wire_extra.get("model", params.get("model"))
+        wire_model_name = wire_model if isinstance(wire_model, str) else effective_model
         wire_choice = wire_extra.get("tool_choice", params.get("tool_choice"))
         wire_caps = (
             request_caps
@@ -4880,11 +5043,65 @@ class AnthropicProvider:
             and wire_choice.get("type") in {"any", "tool"}
         ):
             raise KernelInvalidRequestError(
-                f"{wire_model} supports only tool_choice 'auto' or "
+                f"{wire_model_name} supports only tool_choice 'auto' or "
                 "'none'; required/any and named tool choice are unavailable.",
                 provider="anthropic",
-                model=wire_model if isinstance(wire_model, str) else effective_model,
+                model=wire_model_name,
                 status_code=400,
+                retryable=False,
+            )
+        has_wire_thinking = "thinking" in wire_extra or "thinking" in params
+        wire_thinking = (
+            wire_extra.get("thinking")
+            if "thinking" in wire_extra
+            else params.get("thinking")
+        )
+        if wire_caps.requires_adaptive_thinking and has_wire_thinking:
+            if not isinstance(wire_thinking, dict):
+                raise KernelInvalidRequestError(
+                    f"{wire_model_name} requires adaptive thinking; "
+                    "non-object or null thinking overrides are unsupported.",
+                    provider="anthropic",
+                    model=wire_model_name,
+                    status_code=400,
+                    retryable=False,
+                )
+            wire_thinking_type = wire_thinking.get("type")
+            if wire_thinking_type is not None and wire_thinking_type != "adaptive":
+                raise KernelInvalidRequestError(
+                    f"{wire_model_name} requires adaptive thinking; "
+                    f"thinking.type={wire_thinking_type!r} is unsupported.",
+                    provider="anthropic",
+                    model=wire_model_name,
+                    status_code=400,
+                    retryable=False,
+                )
+            if "budget_tokens" in wire_thinking:
+                raise KernelInvalidRequestError(
+                    f"{wire_model_name} requires adaptive thinking; "
+                    "thinking.budget_tokens is unsupported (use effort instead).",
+                    provider="anthropic",
+                    model=wire_model_name,
+                    status_code=400,
+                    retryable=False,
+                )
+        wire_speed = (
+            wire_extra.get("speed")
+            if "speed" in wire_extra
+            else params.get("speed")
+        )
+        if (
+            wire_speed == "fast"
+            and not wire_caps.supports_speed
+            and is_first_party_endpoint(self._effective_base_url())
+        ):
+            raise KernelInvalidRequestError(
+                f"{wire_model_name} does not support speed='fast' on Anthropic's "
+                "first-party API.",
+                provider="anthropic",
+                model=wire_model_name,
+                status_code=400,
+                retryable=False,
             )
         if request.max_output_tokens is not None:
             params["max_tokens"] = min(request.max_output_tokens, model_ceiling)
@@ -4894,7 +5111,10 @@ class AnthropicProvider:
         if native_computer_adapter is not None and native_computer_adapter.strict:
             self._validate_sonnet_computer_wire(params, native_computer_adapter)
         self._validate_haiku55_request(
-            params, options, native_computer_adapter=native_computer_adapter
+            params,
+            options,
+            native_computer_adapter=native_computer_adapter,
+            suppress_manual_thinking_budget=suppress_manual_thinking_budget,
         )
         if params.get("model") == "claude-haiku-5-5":
             params["max_tokens"] = min(params["max_tokens"], model_ceiling)
@@ -4927,6 +5147,7 @@ class AnthropicProvider:
             "updates": "thinking-display-updates-2026-08-18",
             "titles": "thinking-display-titles-2026-12-01",
         }
+        is_streaming_request = self._is_streaming_request(request)
         wire_extra = params.get("extra_body")
         wire_extra_thinking = (
             wire_extra.get("thinking") if isinstance(wire_extra, dict) else None
@@ -4947,7 +5168,7 @@ class AnthropicProvider:
         )
 
         if (
-            request_caps.thinking_display_required
+            wire_caps.thinking_display_required
             and merged_thinking.get("type") == "adaptive"
             and (
                 "display" not in merged_thinking
@@ -4967,7 +5188,10 @@ class AnthropicProvider:
             )
             if not isinstance(resolved_display, str) or resolved_display not in _ALLOWED_THINKING_DISPLAY:
                 resolved_display = "summarized"
-            if resolved_display in _DISPLAY_BETAS and beta_suppressed:
+            if (
+                (resolved_display in _DISPLAY_BETAS and beta_suppressed)
+                or (resolved_display == "titles" and not is_streaming_request)
+            ):
                 resolved_display = "summarized"
             if isinstance(wire_extra_thinking, dict):
                 updated_extra = dict(wire_extra)
@@ -4983,18 +5207,29 @@ class AnthropicProvider:
                 base_thinking = updated_thinking
             merged_thinking["display"] = resolved_display
 
-        # If caller explicitly suppressed anthropic-beta to empty, never emit
-        # beta-dependent display modes ("updates" / "titles") without their header.
+        # Downgrade beta-dependent display modes when anthropic-beta is
+        # explicitly suppressed, and downgrade "titles" to "summarized" on
+        # non-streaming requests (Anthropic treats non-streaming titles as omitted).
         effective_display = merged_thinking.get("display")
-        if effective_display in _DISPLAY_BETAS and beta_suppressed:
-            if isinstance(wire_extra_thinking, dict) and wire_extra_thinking.get("display") in _DISPLAY_BETAS:
+        downgrade_display = (
+            (effective_display in _DISPLAY_BETAS and beta_suppressed)
+            or (effective_display == "titles" and not is_streaming_request)
+        )
+        if downgrade_display:
+            if isinstance(wire_extra_thinking, dict) and (
+                wire_extra_thinking.get("display") == effective_display
+                or wire_extra_thinking.get("display") in _DISPLAY_BETAS
+            ):
                 updated_extra = dict(params.get("extra_body") or {})
                 updated_extra_thinking = dict(wire_extra_thinking)
                 updated_extra_thinking["display"] = "summarized"
                 updated_extra["thinking"] = updated_extra_thinking
                 params["extra_body"] = updated_extra
                 wire_extra_thinking = updated_extra_thinking
-            if isinstance(base_thinking, dict) and base_thinking.get("display") in _DISPLAY_BETAS:
+            if isinstance(base_thinking, dict) and (
+                base_thinking.get("display") == effective_display
+                or base_thinking.get("display") in _DISPLAY_BETAS
+            ):
                 updated_thinking = dict(base_thinking)
                 updated_thinking["display"] = "summarized"
                 params["thinking"] = updated_thinking
@@ -5204,13 +5439,7 @@ class AnthropicProvider:
     def supports_native_compaction(self, *, model: str | None = None) -> bool:
         """Local qualification for signed-block creation and replay, with no discovery."""
         target = model or self.default_model
-        runtime_info = self._runtime_model_info_cache.get(target)
-        runtime_compaction = (
-            runtime_info.supports_compaction if runtime_info is not None else None
-        )
-        if type(self) is not AnthropicProvider or not _compaction.supports_model(
-            target, runtime_supported=runtime_compaction
-        ):
+        if type(self) is not AnthropicProvider or not _compaction.supports_model(target):
             return False
         if self._client is None and not self._api_key:
             return False
@@ -5229,11 +5458,7 @@ class AnthropicProvider:
         ) is not None
 
     def rebind_compacted_context(self, message, *, source_model, model):
-        source_runtime = self._runtime_model_info_cache.get(source_model)
-        if not _compaction.supports_model(
-            source_model,
-            runtime_supported=source_runtime.supports_compaction if source_runtime else None,
-        ) or not self.supports_native_compaction(model=model):
+        if not _compaction.supports_model(source_model) or not self.supports_native_compaction(model=model):
             return None
         scope = _compaction.scope_for(self.client)
         block = _compaction.load_block(message, source_model, scope)
@@ -5254,8 +5479,7 @@ class AnthropicProvider:
         # Preserve the conversation's system and tools. The summary endpoint does not
         # accept foreground-only settings such as forced tool choice or stop sequences.
         params = _compaction.request_params(assembly.params)
-        effort = (assembly.params.get("output_config") or {}).get("effort")
-        min_tokens = _compaction.min_compaction_max_tokens(model, effort=effort)
+        min_tokens = _compaction.min_compaction_max_tokens(model)
         if min_tokens > 0 and params.get("max_tokens", 0) < min_tokens:
             params["max_tokens"] = min(min_tokens, request_caps.max_output_tokens)
         instructions = (request.metadata or {}).get("compaction_instructions")
@@ -5515,6 +5739,7 @@ class AnthropicProvider:
         request: ChatRequest,
         retry_config: RetryConfig | None = None,
         _overflow_request_options: Mapping[str, Any] | None = None,
+        _suppress_manual_thinking_budget: bool = False,
         **kwargs,
     ) -> ChatResponse:
         """Handle ChatRequest format with developer message conversion.
@@ -5534,7 +5759,11 @@ class AnthropicProvider:
 
         effective_model = kwargs.get("model", self.default_model)
         self._prevalidate_sonnet_computer(request, kwargs)
-        if self._prevalidate_haiku55_request(request, kwargs):
+        if self._prevalidate_haiku55_request(
+            request,
+            kwargs,
+            suppress_manual_thinking_budget=_suppress_manual_thinking_budget,
+        ):
             effective_model = "claude-haiku-5-5"
         if has_neutral_computer_intent(request.tools or []):
             # Intent compilation uses verified provider facts, not speculative
@@ -5566,6 +5795,7 @@ class AnthropicProvider:
             request_caps=request_caps,
             prefix_state=OrderedDict(prefix_state_before_assembly),
             emit_diagnostics=True,
+            suppress_manual_thinking_budget=_suppress_manual_thinking_budget,
         )
         if assembly is None:
             raise ValueError("Anthropic request assembly requires a string model")
@@ -5666,10 +5896,7 @@ class AnthropicProvider:
                 # emit llm:stream_* events set this flag.  It overrides
                 # self.use_streaming for this single call only — the shared
                 # provider instance's default behavior is completely unchanged.
-                _metadata = getattr(request, "metadata", None)
-                _use_streaming = self.use_streaming
-                if isinstance(_metadata, dict) and _metadata.get("stream") is False:
-                    _use_streaming = False
+                _use_streaming = self._is_streaming_request(request)
 
                 # SDK-only policy stays out of the assembled generation payload.
                 # Explicit transport overrides in extra_request_params win.

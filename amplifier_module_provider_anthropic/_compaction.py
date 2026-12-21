@@ -41,15 +41,12 @@ _COMPACTION_MIN_VERSION: dict[str, tuple[int, int]] = {
 }
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 _MIN_COMPACTION_TOKENS_56_PLUS = 16_000
-_MIN_COMPACTION_TOKENS_HIGH_EFFORT = 64_000
 
 
-def supports_model(model: str | None, *, runtime_supported: bool | None = None) -> bool:
-    """Return True if *model* supports on-demand compaction (API or monotonic floor)."""
+def supports_model(model: str | None) -> bool:
+    """Return True if *model* supports on-demand compaction."""
     if not isinstance(model, str) or not model:
         return False
-    if runtime_supported is not None:
-        return bool(runtime_supported)
     if model in MODELS:
         return True
     identity = model_identity(model)
@@ -62,19 +59,17 @@ def supports_model(model: str | None, *, runtime_supported: bool | None = None) 
     return version >= floor
 
 
-def min_compaction_max_tokens(model: str, *, effort: str | None = None) -> int:
+def min_compaction_max_tokens(model: str) -> int:
     """Minimum safe max_tokens for on-demand compaction summaries.
 
     Opus 5.6+ and Sonnet 5.6+ write longer compaction summaries; Anthropic
-    recommends at least 16,000 tokens (64,000 at xhigh/max effort).
+    recommends at least 16,000 tokens for standalone compaction requests.
     """
     identity = model_identity(model)
     if identity is None:
         return 0
     version = (identity.version[0], identity.version[1] if len(identity.version) > 1 else 0)
     if identity.family in {"opus", "sonnet"} and version >= (5, 6):
-        if effort in {"xhigh", "max"}:
-            return _MIN_COMPACTION_TOKENS_HIGH_EFFORT
         return _MIN_COMPACTION_TOKENS_56_PLUS
     return 0
 
