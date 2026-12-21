@@ -95,16 +95,17 @@ def latest_models(ids: list[str], *, previews: bool = True) -> list[str]:
 def _pattern_match_rank(model_id: str) -> tuple:
     """Deterministic ranking key for glob pattern matches.
 
-    Prefers parsed Claude identities over unparsed strings, highest numeric
-    version first, non-preview over preview, canonical dateless aliases over
-    ``-latest`` and dated snapshots, then newest 8-digit snapshot date.
+    Prefers parsed Claude identities over unparsed strings, non-preview over
+    preview (a higher-version preview never outranks a stable release), highest
+    numeric version, canonical dateless aliases over ``-latest`` and dated
+    snapshots, then newest 8-digit snapshot date.
     """
     identity = model_identity(model_id)
     if identity is not None:
         return (
             1,
-            identity.version,
             not identity.preview,
+            identity.version,
             identity.alias,
             identity.snapshot,
             -len(model_id),
@@ -113,8 +114,8 @@ def _pattern_match_rank(model_id: str) -> tuple:
     _base, snapshot = split_snapshot(model_id.casefold())
     return (
         0,
-        (),
         True,
+        (),
         0 if snapshot else 2,
         snapshot,
         -len(model_id),

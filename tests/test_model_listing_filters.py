@@ -76,18 +76,21 @@ def test_filter_snapshot_and_fresh_metadata():
             "family": "sonnet",
             "display_name": "Latest Claude Sonnet",
             "resolved_model": "claude-sonnet-5-6",
+            "source": "static",
         },
         {
             "id": "claude-opus-*",
             "family": "opus",
             "display_name": "Latest Claude Opus",
             "resolved_model": "claude-opus-5-6",
+            "source": "static",
         },
         {
             "id": "claude-haiku-*",
             "family": "haiku",
             "display_name": "Latest Claude Haiku",
             "resolved_model": "claude-haiku-5-5",
+            "source": "static",
         },
     ]
     assert "purpose_recommendations" not in info
@@ -171,10 +174,19 @@ async def test_default_and_override_no_hidden_policy(wire):
     assert {k: v for k, v in after_metadata.items() if k != "family_tracks"} == {
         k: v for k, v in metadata.items() if k != "family_tracks"
     }
-    sonnet_track = next(
-        t for t in after_metadata["family_tracks"] if t["id"] == "claude-sonnet-*"
-    )
-    assert sonnet_track["resolved_model"] == "claude-sonnet-5-5"
+    tracks_by_id = {t["id"]: t for t in after_metadata["family_tracks"]}
+    assert tracks_by_id["claude-sonnet-*"] == {
+        "id": "claude-sonnet-*",
+        "family": "sonnet",
+        "display_name": "Latest Claude Sonnet",
+        "resolved_model": "claude-sonnet-5-5",
+        "source": "live",
+    }
+    # Families absent from the live active catalog must not fabricate static availability.
+    assert tracks_by_id["claude-opus-*"]["resolved_model"] is None
+    assert tracks_by_id["claude-opus-*"]["source"] == "live"
+    assert tracks_by_id["claude-haiku-*"]["resolved_model"] is None
+    assert tracks_by_id["claude-haiku-*"]["source"] == "live"
     assert len(wire.requests) == 6
     assert not hasattr(provider, "discover_models")
 
