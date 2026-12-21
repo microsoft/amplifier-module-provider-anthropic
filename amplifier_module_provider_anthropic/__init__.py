@@ -5066,11 +5066,10 @@ class AnthropicProvider:
                     status_code=400,
                     retryable=False,
                 )
-            wire_thinking_type = wire_thinking.get("type")
-            if wire_thinking_type is not None and wire_thinking_type != "adaptive":
+            if "type" in wire_thinking and wire_thinking["type"] != "adaptive":
                 raise KernelInvalidRequestError(
                     f"{wire_model_name} requires adaptive thinking; "
-                    f"thinking.type={wire_thinking_type!r} is unsupported.",
+                    f"thinking.type={wire_thinking['type']!r} is unsupported.",
                     provider="anthropic",
                     model=wire_model_name,
                     status_code=400,
@@ -5093,6 +5092,7 @@ class AnthropicProvider:
         if (
             wire_speed == "fast"
             and not wire_caps.supports_speed
+            and wire_caps.family not in {"fable", "mythos"}
             and is_first_party_endpoint(self._effective_base_url())
         ):
             raise KernelInvalidRequestError(

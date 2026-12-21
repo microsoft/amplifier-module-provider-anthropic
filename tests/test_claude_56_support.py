@@ -381,10 +381,12 @@ def test_detect_version_ignores_snapshot_dates_and_preserves_55_boundaries() -> 
         {"thinking": {"type": "enabled", "budget_tokens": 4096}},
         {"thinking": {"type": "adaptive", "budget_tokens": 4096}},
         {"thinking": None},
+        {"thinking": {"type": None}},
         {"extra_body": {"thinking": {"type": "disabled"}}},
         {"extra_body": {"thinking": {"type": "between_tools"}}},
         {"extra_body": {"thinking": {"type": "enabled", "budget_tokens": 4096}}},
         {"extra_body": {"thinking": {"type": "adaptive", "budget_tokens": 4096}}},
+        {"extra_body": {"thinking": {"type": None}}},
     ],
 )
 def test_56_rejects_invalid_thinking_overrides_in_extra_params_and_extra_body(
@@ -467,6 +469,17 @@ def test_opus_56_fast_mode_disabled_in_pricing_and_first_party_overrides() -> No
     )
     assert assembly is not None
     assert assembly.params["extra_body"]["speed"] == "fast"
+
+    # Fable 5.2 and Mythos 5.2 still allow explicit first-party speed='fast' overrides.
+    for fast_model in ("claude-fable-5-2", "claude-mythos-5-2"):
+        p_fast = _provider(fast_model, extra_request_params={"speed": "fast"})
+        assembly_fast = p_fast._assemble_request_params(
+            _request(),
+            request_options={"model": fast_model},
+            request_caps=p_fast._get_capabilities(fast_model),
+        )
+        assert assembly_fast is not None
+        assert assembly_fast.params.get("extra_body", {}).get("speed") == "fast" or assembly_fast.params.get("speed") == "fast"
 
 
 @pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-sonnet-5-6"])
