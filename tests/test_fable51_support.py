@@ -137,7 +137,7 @@ def test_fable51_fallback_target_is_opus():
     """
     provider = _make_provider("claude-fable-5-1")
     target = provider._fallback_target_for_model("claude-fable-5-1")
-    assert target == "claude-opus-5"
+    assert target == "claude-opus-5-6"
 
 
 # ---------------------------------------------------------------------------

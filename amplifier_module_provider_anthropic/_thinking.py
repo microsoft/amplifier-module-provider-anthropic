@@ -8,22 +8,42 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-import re
 from typing import Any
 from urllib.parse import urlparse
+
+from ._model_listing import model_identity
 
 BINDING_BETA = "thinking-binding-controls-2026-08-01"
 PROVENANCE_KEY = "thinking_provenance"
 NATIVE_PROVENANCE = {"version": 1, "provider": "anthropic"}
 
-# Documented preserved-thinking models, not a speculative future-version gate.
+# Preserved-thinking monotonic floors per family:
+#   fable / mythos >= 5.1 (5.1, 5.2, ...)
+#   opus / sonnet / haiku >= 5.5 (5.5, 5.6, ...)
 # https://platform.claude.com/docs/en/build-with-claude/preserved-thinking
-_BINDING_MODELS = re.compile(
-    r"claude-(?:(?:fable|mythos)-5-[12]|(?:opus|sonnet|haiku)-5-5)(?:-\d{8})?\Z"
-)
+_BINDING_MIN_VERSION: dict[str, tuple[int, int]] = {
+    "fable": (5, 1),
+    "mythos": (5, 1),
+    "opus": (5, 5),
+    "sonnet": (5, 5),
+    "haiku": (5, 5),
+}
 
 
-def _first_party(base_url: str) -> bool:
+def _model_has_preserved_thinking(model: Any) -> bool:
+    if not isinstance(model, str):
+        return False
+    identity = model_identity(model)
+    if identity is None or identity.preview or identity.alias == 1:
+        return False
+    floor = _BINDING_MIN_VERSION.get(identity.family)
+    if floor is None:
+        return False
+    version = (identity.version[0], identity.version[1] if len(identity.version) > 1 else 0)
+    return version >= floor
+
+
+def is_first_party_endpoint(base_url: str) -> bool:
     try:
         url = urlparse(base_url)
         return (
@@ -37,11 +57,14 @@ def _first_party(base_url: str) -> bool:
         return False
 
 
+_first_party = is_first_party_endpoint
+
+
 def supports_binding(model: Any, base_url: str | Callable[[], str]) -> bool:
-    """Only documented models on the SDK-resolved first-party endpoint."""
+    """Preserved-thinking models on the SDK-resolved first-party endpoint."""
     return (
-        isinstance(model, str) and bool(_BINDING_MODELS.fullmatch(model))
-        and _first_party(base_url() if callable(base_url) else base_url)
+        _model_has_preserved_thinking(model)
+        and is_first_party_endpoint(base_url() if callable(base_url) else base_url)
     )
 
 

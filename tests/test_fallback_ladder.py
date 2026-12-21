@@ -55,15 +55,15 @@ def test_fable_resolves_to_opus_not_dead():
     """T-B01: fable was completely dead before this release (no rung at
     all in the old if/elif chain) -- it must now resolve."""
     provider = _make_provider("claude-fable-5")
-    assert provider._fallback_target_for_model("claude-fable-5") == "claude-opus-5"
+    assert provider._fallback_target_for_model("claude-fable-5") == "claude-opus-5-6"
 
 
 def test_full_ladder_walk_from_fable_to_terminal():
     """T-B02: fable -> opus -> sonnet -> haiku -> None, four full rungs."""
     provider = _make_provider("claude-fable-5")
-    assert provider._fallback_target_for_model("claude-fable-5") == "claude-opus-5"
-    assert provider._fallback_target_for_model("claude-opus-5") == "claude-sonnet-5"
-    assert provider._fallback_target_for_model("claude-sonnet-5") == "claude-haiku-4-5"
+    assert provider._fallback_target_for_model("claude-fable-5") == "claude-opus-5-6"
+    assert provider._fallback_target_for_model("claude-opus-5") == "claude-sonnet-5-6"
+    assert provider._fallback_target_for_model("claude-sonnet-5") == "claude-haiku-5-5"
     assert provider._fallback_target_for_model("claude-haiku-4-5") is None
 
 
@@ -84,7 +84,7 @@ def test_unusable_rung_is_skipped_not_fatal():
     )
     # sonnet's override resolves to the SAME model that was requested --
     # unusable -- so the walk must continue past sonnet to haiku, not stop.
-    assert provider._fallback_target_for_model("claude-opus-5") == "claude-haiku-4-5"
+    assert provider._fallback_target_for_model("claude-opus-5") == "claude-haiku-5-5"
 
 
 def test_blank_override_falls_through_to_static_backstop():
@@ -93,7 +93,7 @@ def test_blank_override_falls_through_to_static_backstop():
     through the three-source precedence to the static backstop, which is
     always populated for opus/sonnet/haiku. This is NOT a dead rung."""
     provider = _make_provider("claude-opus-5", fallback_models={"sonnet": ""})
-    assert provider._fallback_target_for_model("claude-opus-5") == "claude-sonnet-5"
+    assert provider._fallback_target_for_model("claude-opus-5") == "claude-sonnet-5-6"
 
 
 def test_fallback_models_override_beats_static_map():
@@ -128,7 +128,7 @@ def test_warm_family_latest_swallows_errors_and_keeps_static_fallback():
 
     provider.list_models = _raise  # type: ignore[method-assign]
     asyncio.run(provider._warm_family_latest())
-    assert provider._resolve_fallback_model("opus") == "claude-opus-5"
+    assert provider._resolve_fallback_model("opus") == "claude-opus-5-6"
 
 
 def test_warm_family_latest_runs_at_most_once():
@@ -170,7 +170,7 @@ def test_terminal_family_with_fallback_enabled_is_informational(caplog, model, e
     assert provider._fallback_on_overload is True
     assert provider._fallback_target_for_model(model) is None
     # Do not mutate the option just because the constructor default is Haiku.
-    assert provider._fallback_target_for_model("claude-opus-5-5") == "claude-sonnet-5"
+    assert provider._fallback_target_for_model("claude-opus-5-5") == "claude-sonnet-5-6"
 
 
 @pytest.mark.parametrize("enabled", [False, "false"])
@@ -231,7 +231,7 @@ def test_mythos_ladder_target_is_opus():
     """Mythos enters the ladder as a peer of fable -- both step down to
     opus, not to each other."""
     provider = _make_provider("claude-mythos-5")
-    assert provider._fallback_target_for_model("claude-mythos-5") == "claude-opus-5"
+    assert provider._fallback_target_for_model("claude-mythos-5") == "claude-opus-5-6"
 
 
 # ---------------------------------------------------------------------------
@@ -251,17 +251,15 @@ def test_ladder_cycle_guard_returns_none_and_warns(caplog):
     # claude-opus-5 requested; sonnet override points back at the same
     # model id, which is filtered as "target == model_id" and the walk
     # continues to haiku.
-    assert result == "claude-haiku-4-5"
+    assert result == "claude-haiku-5-5"
 
 
 def test_refusal_on_opus_resolves_to_ladder_target():
     """T-B15: a refusal on an opus model resolves to the ladder's target
-    (claude-sonnet-5, the static backstop) -- not the old hardcoded
-    claude-opus-4-8 escalation target, and not None (both opus instances'
-    refusal fallback was silently dead under the old
-    opus->claude-opus-4-8->same-family->None chain)."""
+    (claude-sonnet-5-6, the static backstop) -- not the old hardcoded
+    claude-opus-4-8 escalation target, and not None."""
     provider = _make_provider("claude-opus-5")
-    assert provider._refusal_fallback_target("claude-opus-5") == "claude-sonnet-5"
+    assert provider._refusal_fallback_target("claude-opus-5") == "claude-sonnet-5-6"
 
 
 def test_fallback_ladder_defaults_corrected():

@@ -4,7 +4,7 @@ from amplifier_module_provider_anthropic import AnthropicProvider
 
 
 def test_default_is_current_sonnet():
-    assert AnthropicProvider(api_key="test").default_model == "claude-sonnet-5-5"
+    assert AnthropicProvider(api_key="test").default_model == "claude-sonnet-5-6"
 
 
 def test_explicit_pin_is_preserved():

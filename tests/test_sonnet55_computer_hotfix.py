@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -18,6 +19,14 @@ from amplifier_module_provider_anthropic import AnthropicProvider
 MODEL = "claude-sonnet-5-5"
 GA = "computer_toolset_20260801"
 LEGACY = "computer_20251124"
+
+
+@pytest.fixture(autouse=True, params=["claude-sonnet-5-5", "claude-sonnet-5-6"])
+def _sonnet_model(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> str:
+    monkeypatch.setattr(sys.modules[__name__], "MODEL", request.param)
+    return request.param
 
 
 def function(name: str) -> ToolSpec:
@@ -58,7 +67,8 @@ def member(name: str = "left_click", input_data: Any = None, **extra: Any) -> di
     }
 
 
-def sdk_message(content: list[dict], model: str = MODEL) -> dict:
+def sdk_message(content: list[dict], model: str | None = None) -> dict:
+    model = MODEL if model is None else model
     return {
         "id": "msg_example",
         "type": "message",
@@ -71,7 +81,8 @@ def sdk_message(content: list[dict], model: str = MODEL) -> dict:
     }
 
 
-def sse(content: list[dict], model: str = MODEL) -> bytes:
+def sse(content: list[dict], model: str | None = None) -> bytes:
+    model = MODEL if model is None else model
     initial = sdk_message([], model)
     initial["stop_reason"] = None
     initial["usage"]["output_tokens"] = 0
@@ -114,10 +125,11 @@ class Wire:
     def __init__(
         self,
         content: list[dict] | None = None,
-        model: str = MODEL,
+        model: str | None = None,
         sdk_default_endpoint: bool = False,
         **config: Any,
     ):
+        model = MODEL if model is None else model
         self.captured: list[tuple[str, dict, dict]] = []
         self.effects: list[Any] = []
         self.content = [member()] if content is None else content
@@ -324,6 +336,10 @@ async def test_native_custom_endpoint_is_refused(base_url: str):
         "claude-sonnet-5-5-latest",
         "claude-sonnet-5-5-",
         "claude-sonnet-5-5preview",
+        "claude-sonnet-5-6-20261221",
+        "claude-sonnet-5-6-latest",
+        "claude-sonnet-5-6-",
+        "claude-sonnet-5-6preview",
     ],
 )
 async def test_unverified_sonnet_suffix_is_refused(model: str):
@@ -402,7 +418,7 @@ async def test_forcing_and_fine_grained_native_streaming_fail_closed(config: dic
 async def test_public_forced_native_choices_fail_closed(choice: Any):
     wire = Wire()
     try:
-        with pytest.raises(InvalidRequestError, match="auto/none"):
+        with pytest.raises(InvalidRequestError, match=r"(auto/none|'auto' or 'none')"):
             await wire.complete(request([native()], tool_choice=choice))
         assert wire.captured == wire.effects == []
         assert wire.hooks.emit.await_count == 0

@@ -12,7 +12,11 @@ import pytest
 
 import amplifier_module_provider_anthropic as anthropic_module
 from amplifier_core import ModuleCoordinator
-from amplifier_core.message_models import ChatRequest, Message
+from amplifier_core.llm_errors import (
+    InvalidRequestError as KernelInvalidRequestError,
+    ProviderUnavailableError as KernelProviderUnavailableError,
+)
+from amplifier_core.message_models import ChatRequest, Message, ToolSpec
 from amplifier_module_provider_anthropic import AnthropicProvider
 
 from tests._helpers import DummyResponse, FakeCoordinator
@@ -134,7 +138,7 @@ class TestTemporaryFallbackOnOverload:
         assert models == [
             "claude-opus-4-6",
             "claude-opus-4-6",
-            "claude-sonnet-5",
+            "claude-sonnet-5-6",
         ]
 
         fake_coord = cast(FakeCoordinator, provider.coordinator)
@@ -143,7 +147,7 @@ class TestTemporaryFallbackOnOverload:
         ]
         assert len(open_events) == 1
         assert open_events[0][1]["requested_model"] == "claude-opus-4-6"
-        assert open_events[0][1]["fallback_model"] == "claude-sonnet-5"
+        assert open_events[0][1]["fallback_model"] == "claude-sonnet-5-6"
 
     @patch("asyncio.sleep", new_callable=AsyncMock)
     def test_fallback_clamps_max_tokens_to_lower_model_ceiling(self, mock_sleep):
@@ -195,6 +199,56 @@ class TestTemporaryFallbackOnOverload:
                     supports_adaptive_thinking=True,
                 ),
                 _runtime_model_info(
+                    max_input_tokens=1_000_000,
+                    max_tokens=64_000,
+                    supports_thinking=True,
+                    supports_adaptive_thinking=True,
+                ),
+            ]
+        )
+        provider.client.messages.with_raw_response.create = AsyncMock(
+            side_effect=[
+                _make_sdk_overloaded_error(),
+                _make_sdk_overloaded_error(),
+                _make_raw_success("claude-haiku-5-5"),
+            ]
+        )
+
+        result = asyncio.run(
+            provider.complete(
+                _simple_request(),
+                extended_thinking=True,
+                thinking_budget_tokens=120_000,
+            )
+        )
+
+        assert result is not None
+        fallback_call = (
+            provider.client.messages.with_raw_response.create.await_args_list[-1]
+        )
+        assert fallback_call.kwargs["model"] == "claude-haiku-5-5"
+        assert fallback_call.kwargs["max_tokens"] == 64_000
+        assert fallback_call.kwargs["thinking"]["type"] == "adaptive"
+        assert "budget_tokens" not in fallback_call.kwargs["thinking"]
+
+    @patch("asyncio.sleep", new_callable=AsyncMock)
+    def test_fallback_clamps_manual_thinking_budget_for_legacy_haiku(self, mock_sleep):
+        provider = _make_provider(
+            "claude-sonnet-4-6",
+            fallback_on_overload=True,
+            fallback_retry_count=1,
+            fallback_cooldown_seconds=300,
+            fallback_models={"haiku": "claude-haiku-4-5"},
+        )
+        provider._get_runtime_model_info = AsyncMock(
+            side_effect=[
+                _runtime_model_info(
+                    max_input_tokens=1_000_000,
+                    max_tokens=64_000,
+                    supports_thinking=True,
+                    supports_adaptive_thinking=True,
+                ),
+                _runtime_model_info(
                     max_input_tokens=200_000,
                     max_tokens=64_000,
                     supports_thinking=True,
@@ -226,6 +280,125 @@ class TestTemporaryFallbackOnOverload:
         assert fallback_call.kwargs["max_tokens"] == 64_000
         assert fallback_call.kwargs["thinking"]["type"] == "enabled"
         assert fallback_call.kwargs["thinking"]["budget_tokens"] == 63_999
+
+    @patch("asyncio.sleep", new_callable=AsyncMock)
+    def test_fallback_suppresses_mount_config_thinking_budget_on_adaptive_only_target(
+        self, mock_sleep
+    ):
+        provider = _make_provider(
+            "claude-sonnet-4-6",
+            fallback_on_overload=True,
+            fallback_retry_count=1,
+            fallback_cooldown_seconds=300,
+            extended_thinking=True,
+            thinking_budget_tokens=4096,
+        )
+        provider._get_runtime_model_info = AsyncMock(return_value=None)
+        provider.client.messages.with_raw_response.create = AsyncMock(
+            side_effect=[
+                _make_sdk_overloaded_error(),
+                _make_sdk_overloaded_error(),
+                _make_raw_success("claude-haiku-5-5"),
+                _make_raw_success("claude-haiku-5-5"),
+            ]
+        )
+
+        # First call hits 529 on Sonnet 4.6 and falls back to Haiku 5.5 cleanly.
+        first = asyncio.run(provider.complete(_simple_request()))
+        assert first is not None
+        # Second call during the active cooldown window also succeeds without failing prevalidation.
+        second = asyncio.run(provider.complete(_simple_request()))
+        assert second is not None
+        # Shared provider configuration must never be mutated.
+        assert provider.config["thinking_budget_tokens"] == 4096
+
+        fallback_call = (
+            provider.client.messages.with_raw_response.create.await_args_list[-1]
+        )
+        assert fallback_call.kwargs["model"] == "claude-haiku-5-5"
+        assert fallback_call.kwargs["thinking"]["type"] == "adaptive"
+        assert "budget_tokens" not in fallback_call.kwargs["thinking"]
+
+        # Direct Haiku 5.5 calls with mount-config thinking_budget_tokens must still fail closed.
+        direct_haiku = _make_provider(
+            "claude-haiku-5-5",
+            extended_thinking=True,
+            thinking_budget_tokens=4096,
+        )
+        with pytest.raises(KernelInvalidRequestError, match="thinking_budget_tokens"):
+            asyncio.run(direct_haiku.complete(_simple_request()))
+
+    @patch("asyncio.sleep", new_callable=AsyncMock)
+    def test_fallback_skips_target_rejecting_forced_tool_choice(self, mock_sleep):
+        tool = ToolSpec(
+            name="lookup",
+            description="Look up a record",
+            parameters={"type": "object", "properties": {}},
+        )
+        forced_request = ChatRequest(
+            messages=[Message(role="user", content="Look it up")],
+            tools=[tool],
+            tool_choice="required",
+        )
+        provider = _make_provider(
+            "claude-opus-4-6",
+            fallback_on_overload=True,
+            fallback_retry_count=1,
+            fallback_cooldown_seconds=300,
+        )
+        provider._get_runtime_model_info = AsyncMock(return_value=None)
+        provider.client.messages.with_raw_response.create = AsyncMock(
+            side_effect=[
+                _make_sdk_overloaded_error(),
+                _make_sdk_overloaded_error(),
+                _make_raw_success("claude-haiku-5-5"),
+            ]
+        )
+
+        result = asyncio.run(provider.complete(forced_request))
+        assert result is not None
+        called_models = [
+            call.kwargs["model"]
+            for call in provider.client.messages.with_raw_response.create.await_args_list
+        ]
+        # Sonnet 5.6 rejects forced tool_choice, so fallback skips it and uses Haiku 5.5.
+        assert called_models == ["claude-opus-4-6", "claude-opus-4-6", "claude-haiku-5-5"]
+
+    @patch("asyncio.sleep", new_callable=AsyncMock)
+    def test_fallback_reraises_overload_without_opening_window_when_no_forced_tool_choice_target(
+        self, mock_sleep
+    ):
+        tool = ToolSpec(
+            name="lookup",
+            description="Look up a record",
+            parameters={"type": "object", "properties": {}},
+        )
+        forced_request = ChatRequest(
+            messages=[Message(role="user", content="Look it up")],
+            tools=[tool],
+            tool_choice="required",
+        )
+        provider = _make_provider(
+            "claude-opus-5",
+            fallback_on_overload=True,
+            fallback_retry_count=1,
+            fallback_cooldown_seconds=300,
+            max_retries=1,
+            fallback_models={"sonnet": "claude-sonnet-5-6", "haiku": "claude-sonnet-5-6"},
+        )
+        provider._get_runtime_model_info = AsyncMock(return_value=None)
+        provider.client.messages.with_raw_response.create = AsyncMock(
+            side_effect=[
+                _make_sdk_overloaded_error(),
+                _make_sdk_overloaded_error(),
+            ]
+        )
+
+        with pytest.raises(KernelProviderUnavailableError) as exc_info:
+            asyncio.run(provider.complete(forced_request))
+        assert exc_info.value.status_code == 529
+        # No broken fallback window was opened for opus.
+        assert anthropic_module._get_active_fallback_window("opus") is None
 
     def test_enable_1m_context_never_adds_a_beta_header(self):
         """1M context is GA, default, and standard-priced on every model
@@ -314,7 +487,7 @@ class TestTemporaryFallbackOnOverload:
 
         persisted = json.loads(state_path.read_text())
         assert persisted["version"] == 1
-        assert persisted["windows"]["opus"]["fallback_model"] == "claude-sonnet-5"
+        assert persisted["windows"]["opus"]["fallback_model"] == "claude-sonnet-5-6"
 
         anthropic_module._clear_fallback_windows()
 
@@ -325,7 +498,7 @@ class TestTemporaryFallbackOnOverload:
             fallback_state_path=str(state_path),
         )
         fresh_provider.client.messages.with_raw_response.create = AsyncMock(
-            return_value=_make_raw_success("claude-sonnet-5")
+            return_value=_make_raw_success("claude-sonnet-5-6")
         )
 
         second_result = asyncio.run(fresh_provider.complete(_simple_request()))
@@ -335,7 +508,7 @@ class TestTemporaryFallbackOnOverload:
             call.kwargs["model"]
             for call in fresh_provider.client.messages.with_raw_response.create.await_args_list
         ]
-        assert models == ["claude-sonnet-5"]
+        assert models == ["claude-sonnet-5-6"]
 
     def test_expired_persisted_breaker_state_is_ignored(self, tmp_path):
         state_path = tmp_path / "anthropic-fallback-state.json"
@@ -471,7 +644,7 @@ class TestTemporaryFallbackOnOverload:
         assert models == [
             "claude-sonnet-4-6",
             "claude-sonnet-4-6",
-            "claude-haiku-4-5",
+            "claude-haiku-5-5",
         ]
 
     @patch("asyncio.sleep", new_callable=AsyncMock)

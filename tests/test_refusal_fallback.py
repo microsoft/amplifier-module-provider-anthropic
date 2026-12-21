@@ -97,7 +97,7 @@ def _assistant_content(message: Message) -> list:
 # (a) Refusal triggers exactly one fallback call; fallback response returned
 # ---------------------------------------------------------------------------
 def test_refusal_triggers_single_fallback_call_with_thinking_stripped():
-    provider = _make_provider("claude-fable-5")
+    provider = _make_provider("claude-fable-5", fallback_models={"opus": "claude-opus-5"})
     request = _request_with_refused_turn()
 
     refusal_response = _response("refusal", text="")
@@ -113,9 +113,7 @@ def test_refusal_triggers_single_fallback_call_with_thinking_stripped():
 
     _, second_call = provider._complete_chat_request.await_args_list
 
-    # Second (fallback) call goes to the ladder's resolved target for
-    # fable's next-lower rung (opus) -- the static backstop, since no
-    # fallback_models override or live cache entry is set.
+    # Legacy non-preserved target (claude-opus-5) strips thinking blocks locally.
     assert second_call.kwargs["model"] == "claude-opus-5"
 
     # The fallback request has thinking/redacted_thinking stripped from the
@@ -178,7 +176,7 @@ def test_refusal_fallback_target_none_when_same_family():
     )
     # opus -> sonnet override resolves to an opus-family id -> rejected ->
     # walk continues to haiku, which IS a valid (different-family) target.
-    assert provider._refusal_fallback_target("claude-opus-4-5") == "claude-haiku-4-5"
+    assert provider._refusal_fallback_target("claude-opus-4-5") == "claude-haiku-5-5"
 
 
 def test_refusal_fallback_uses_same_target_resolution_as_overload():

@@ -57,9 +57,18 @@ def test_filter_snapshot_and_fresh_metadata():
     values["include"].append("*")
     info = provider.get_model_list_info()
     assert set(info) == {
-        "version", "source", "filters_keyword", "filters_schema",
-        "default_filters", "unfiltered", "override",
+        "version", "source", "request_reasoning_efforts", "filters_keyword",
+        "filters_schema", "default_filters", "unfiltered", "override",
     }
+    assert info["request_reasoning_efforts"]["claude-opus-5-6"] == [
+        "low", "medium", "high", "xhigh", "max"
+    ]
+    assert info["request_reasoning_efforts"]["claude-sonnet-5-6"] == [
+        "low", "medium", "high", "xhigh", "max"
+    ]
+    assert info["request_reasoning_efforts"]["claude-sonnet-4-6"] == [
+        "low", "medium", "high", "max"
+    ]
     assert "purpose_recommendations" not in info
     assert info["source"] == "provider-api"
     assert info["override"] == "replace"
@@ -68,6 +77,7 @@ def test_filter_snapshot_and_fresh_metadata():
     before = deepcopy(info)
     info["default_filters"]["include"].append("*")
     info["filters_schema"]["properties"].clear()
+    info["request_reasoning_efforts"].clear()
     assert provider.get_model_list_info() == before
     assert provider._client is None
     with pytest.raises(FrozenInstanceError):

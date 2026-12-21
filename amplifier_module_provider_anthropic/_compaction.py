@@ -6,12 +6,13 @@ import hmac
 from amplifier_core.llm_errors import LLMError
 
 from ._image_content import image_values
+from ._model_listing import model_identity
 
 KEY = "anthropic:compaction"
 BETA = "compact-2026-09-04"
 PORTABLE = "context-managed:portable-summary"
 # Documented models supporting compact-2026-09-04 on-demand compaction.
-# https://platform.claude.com/docs/en/build-with-claude/compaction-background
+# https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand
 MODELS = frozenset({
     "claude-fable-5-2",
     "claude-mythos-5-2",
@@ -19,8 +20,10 @@ MODELS = frozenset({
     "claude-mythos-5-1",
     "claude-fable-5",
     "claude-mythos-5",
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
+    "claude-sonnet-5-6",
     "claude-sonnet-5-5",
     "claude-sonnet-5",
     "claude-haiku-5-5",
@@ -29,7 +32,46 @@ MODELS = frozenset({
     "claude-opus-4-6",
     "claude-sonnet-4-6",
 })
+_COMPACTION_MIN_VERSION: dict[str, tuple[int, int]] = {
+    "fable": (5, 0),
+    "mythos": (5, 0),
+    "opus": (4, 6),
+    "sonnet": (4, 6),
+    "haiku": (5, 5),
+}
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
+_MIN_COMPACTION_TOKENS_56_PLUS = 16_000
+
+
+def supports_model(model: str | None) -> bool:
+    """Return True if *model* supports on-demand compaction."""
+    if not isinstance(model, str) or not model:
+        return False
+    if model in MODELS:
+        return True
+    identity = model_identity(model)
+    if identity is None or identity.preview or identity.alias == 1 or identity.snapshot:
+        return False
+    floor = _COMPACTION_MIN_VERSION.get(identity.family)
+    if floor is None:
+        return False
+    version = (identity.version[0], identity.version[1] if len(identity.version) > 1 else 0)
+    return version >= floor
+
+
+def min_compaction_max_tokens(model: str) -> int:
+    """Minimum safe max_tokens for on-demand compaction summaries.
+
+    Opus 5.6+ and Sonnet 5.6+ write longer compaction summaries; Anthropic
+    recommends at least 16,000 tokens for standalone compaction requests.
+    """
+    identity = model_identity(model)
+    if identity is None:
+        return 0
+    version = (identity.version[0], identity.version[1] if len(identity.version) > 1 else 0)
+    if identity.family in {"opus", "sonnet"} and version >= (5, 6):
+        return _MIN_COMPACTION_TOKENS_56_PLUS
+    return 0
 
 
 def validate_block(block):

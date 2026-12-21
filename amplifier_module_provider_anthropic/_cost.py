@@ -85,6 +85,14 @@ _RATES: dict[str, dict[str, Decimal]] = {
         "cache_read_per_m": Decimal("0.10"),
         "cache_write_per_m": Decimal("2.50"),
     },
+    # Claude Sonnet 5.6 ($2 / $10 / $0.10 / $2.50; 1h write derived as 2x input = $4).
+    # Verified 2026-12-21: https://platform.claude.com/docs/en/about-claude/pricing
+    "claude-sonnet-5-6": {
+        "input_per_m": Decimal("2.00"),
+        "output_per_m": Decimal("10.00"),
+        "cache_read_per_m": Decimal("0.10"),
+        "cache_write_per_m": Decimal("2.50"),
+    },
     # ------------------------------------------------------------------
     # Claude Opus 4.5 / 4.6 / 4.7 family  ($5 / $25 / $0.50 / $6.25)
     # Source: anthropic.com/news/claude-opus-4-7 (verified 2026-05-07)
@@ -151,6 +159,14 @@ _RATES: dict[str, dict[str, Decimal]] = {
     # Claude Opus 5.5 ($4 / $20 / $0.20 / $5); a one-hour cache write is
     # derived by compute_cost() as 2x input ($8/MTok).
     "claude-opus-5-5": {
+        "input_per_m": Decimal("4.00"),
+        "output_per_m": Decimal("20.00"),
+        "cache_read_per_m": Decimal("0.20"),
+        "cache_write_per_m": Decimal("5.00"),
+    },
+    # Claude Opus 5.6 ($4 / $20 / $0.20 / $5; 1h write derived as 2x input = $8).
+    # Verified 2026-12-21: https://platform.claude.com/docs/en/about-claude/pricing
+    "claude-opus-5-6": {
         "input_per_m": Decimal("4.00"),
         "output_per_m": Decimal("20.00"),
         "cache_read_per_m": Decimal("0.20"),
@@ -259,10 +275,10 @@ _FAST_ELIGIBLE_MODELS: set[str] = {
 
 _HAIKU_MODEL = "claude-haiku-5-5"
 _GEO_ELIGIBLE_MODELS = {
-    "claude-sonnet-4-6", "claude-sonnet-5", "claude-sonnet-5-5",
+    "claude-sonnet-4-6", "claude-sonnet-5", "claude-sonnet-5-5", "claude-sonnet-5-6",
     "claude-opus-4-6", "claude-opus-4-6-20260101", "claude-opus-4-7",
     "claude-opus-4-7-20260416", "claude-opus-4-8", "claude-opus-5",
-    "claude-opus-5-5", "claude-fable-5", "claude-fable-5-1",
+    "claude-opus-5-5", "claude-opus-5-6", "claude-fable-5", "claude-fable-5-1",
     "claude-fable-5-2", _HAIKU_MODEL,
 }
 _HAIKU_THRESHOLD = 100_000
@@ -492,11 +508,6 @@ def compute_cost_result(
     # object). Passing neither param preserves the pre-split legacy path
     # below unchanged — a graceful fallback for older SDK response shapes
     # (or test doubles) that only carry the aggregate count.
-    has_ttl_split = (
-        cache_creation_5m_input_tokens is not None
-        or cache_creation_1h_input_tokens is not None
-    )
-
     if has_ttl_split:
         five_min_tokens = cache_creation_5m_input_tokens or 0
         one_hour_tokens = cache_creation_1h_input_tokens or 0
@@ -506,7 +517,6 @@ def compute_cost_result(
         # figure) and note the discrepancy at debug level only — this is
         # observability for an unexpected SDK response shape, not a user
         # actionable warning.
-        split_total = five_min_tokens + one_hour_tokens
         if cache_creation_input_tokens and split_total != cache_creation_input_tokens:
             logger.debug(
                 "cache_creation TTL split (5m=%s + 1h=%s = %s) does not match "
