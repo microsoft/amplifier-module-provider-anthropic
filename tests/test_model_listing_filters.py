@@ -92,6 +92,13 @@ def test_filter_snapshot_and_fresh_metadata():
             "resolved_model": "claude-haiku-5-5",
             "source": "static",
         },
+        {
+            "id": "claude-fable-*",
+            "family": "fable",
+            "display_name": "Latest Claude Fable",
+            "resolved_model": "claude-fable-5-2",
+            "source": "static",
+        },
     ]
     assert "purpose_recommendations" not in info
     assert info["source"] == "provider-api"
@@ -183,6 +190,7 @@ async def test_default_and_override_no_hidden_policy(wire):
     assert "claude-sonnet-*" in after_metadata["request_reasoning_efforts"]
     assert "claude-opus-*" not in after_metadata["request_reasoning_efforts"]
     assert "claude-haiku-*" not in after_metadata["request_reasoning_efforts"]
+    assert "claude-fable-*" not in after_metadata["request_reasoning_efforts"]
     tracks_by_id = {t["id"]: t for t in after_metadata["family_tracks"]}
     assert tracks_by_id["claude-sonnet-*"] == {
         "id": "claude-sonnet-*",
@@ -196,6 +204,8 @@ async def test_default_and_override_no_hidden_policy(wire):
     assert tracks_by_id["claude-opus-*"]["source"] == "live"
     assert tracks_by_id["claude-haiku-*"]["resolved_model"] is None
     assert tracks_by_id["claude-haiku-*"]["source"] == "live"
+    assert tracks_by_id["claude-fable-*"]["resolved_model"] is None
+    assert tracks_by_id["claude-fable-*"]["source"] == "live"
     assert len(wire.requests) == 6
     assert not hasattr(provider, "discover_models")
 

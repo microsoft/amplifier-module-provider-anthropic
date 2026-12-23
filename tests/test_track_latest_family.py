@@ -529,11 +529,18 @@ async def test_real_list_models_populates_pattern_resolution_without_extra_fetch
         "resolved_model": "claude-opus-6-0",
         "source": "live",
     }
-    # Haiku is absent from the live catalog: never fabricate static availability.
+    # Absent live families must never fabricate static availability.
     assert tracks["claude-haiku-*"] == {
         "id": "claude-haiku-*",
         "family": "haiku",
         "display_name": "Latest Claude Haiku",
+        "resolved_model": None,
+        "source": "live",
+    }
+    assert tracks["claude-fable-*"] == {
+        "id": "claude-fable-*",
+        "family": "fable",
+        "display_name": "Latest Claude Fable",
         "resolved_model": None,
         "source": "live",
     }
@@ -849,12 +856,21 @@ def test_get_model_list_info_exposes_family_tracks_and_pattern_efforts() -> None
             "resolved_model": "claude-haiku-5-5",
             "source": "static",
         },
+        {
+            "id": "claude-fable-*",
+            "family": "fable",
+            "display_name": "Latest Claude Fable",
+            "resolved_model": "claude-fable-5-2",
+            "source": "static",
+        },
     ]
 
     efforts = info["request_reasoning_efforts"]
     assert efforts["claude-sonnet-*"] == ["low", "medium", "high", "xhigh", "max"]
     assert efforts["claude-opus-*"] == ["low", "medium", "high", "xhigh", "max"]
     assert efforts["claude-haiku-*"] == ["low", "medium", "high", "xhigh", "max"]
+    assert efforts["claude-fable-*"] == efforts["claude-fable-5-2"]
+    assert efforts["claude-fable-*"] == ["low", "medium", "high", "xhigh", "max"]
 
     # Fresh copy isolation: mutating returned metadata must not affect provider state.
     snapshot = deepcopy(info)
@@ -927,3 +943,113 @@ async def test_request_budget_returns_unavailable_for_unresolved_pattern(
     result = await provider.request_budget(_request(), context_estimate=100)
     assert result is None or result.get("available") is False
     assert api_wire.message_requests == []
+
+
+@pytest.mark.asyncio
+async def test_fable_family_track_live_active_and_absent(
+    api_wire: _MockAnthropicWire,
+) -> None:
+    # Account with active Fable advertises live resolved_model and matching efforts.
+    api_wire.model_responses.append(
+        _page("claude-sonnet-5-6", "claude-fable-5-1", "claude-fable-5-2")
+    )
+    provider_with_fable = api_wire.provider("claude-fable-*")
+    await provider_with_fable.list_models()
+
+    info_with_fable = provider_with_fable.get_model_list_info()
+    tracks_with_fable = {t["id"]: t for t in info_with_fable["family_tracks"]}
+    assert tracks_with_fable["claude-fable-*"] == {
+        "id": "claude-fable-*",
+        "family": "fable",
+        "display_name": "Latest Claude Fable",
+        "resolved_model": "claude-fable-5-2",
+        "source": "live",
+    }
+    efforts_with_fable = info_with_fable["request_reasoning_efforts"]
+    assert (
+        efforts_with_fable["claude-fable-*"]
+        == efforts_with_fable["claude-fable-5-2"]
+    )
+    assert efforts_with_fable["claude-fable-*"] == [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    ]
+
+    # Without active Fable, resolved_model is None and pattern efforts are omitted.
+    api_wire.model_responses.append(_page("claude-sonnet-5-6", "claude-opus-5-6"))
+    provider_without_fable = api_wire.provider("claude-sonnet-*")
+    await provider_without_fable.list_models()
+
+    info_without_fable = provider_without_fable.get_model_list_info()
+    tracks_without_fable = {t["id"]: t for t in info_without_fable["family_tracks"]}
+    assert tracks_without_fable["claude-fable-*"] == {
+        "id": "claude-fable-*",
+        "family": "fable",
+        "display_name": "Latest Claude Fable",
+        "resolved_model": None,
+        "source": "live",
+    }
+    assert "claude-fable-*" not in info_without_fable["request_reasoning_efforts"]
+
+
+@pytest.mark.asyncio
+async def test_mount_pins_fable_pattern_and_completes_concrete_model(
+    api_wire: _MockAnthropicWire,
+) -> None:
+    api_wire.model_responses.append(
+        _page("claude-sonnet-5-6", "claude-fable-5-1", "claude-fable-5-2")
+    )
+    coordinator = _MountCoordinator()
+
+    cleanup = await mount(
+        coordinator,
+        config={
+            "api_key": "test-key",
+            "default_model": "claude-fable-*",
+            "enable_prompt_caching": False,
+            "use_streaming": False,
+        },
+    )
+    assert cleanup is not None
+    try:
+        provider = coordinator.mounted["providers"]["anthropic"]
+
+        assert provider.default_model == "claude-fable-5-2"
+        assert provider._configured_default_model == "claude-fable-*"
+        assert provider.get_info().defaults["model"] == "claude-fable-5-2"
+        assert len(api_wire.model_requests) == 1
+
+        # First complete() reuses the mount-time pin with zero extra /v1/models calls.
+        await provider.complete(_request())
+        assert len(api_wire.model_requests) == 1
+        assert [req["model"] for req in api_wire.message_requests] == [
+            "claude-fable-5-2"
+        ]
+    finally:
+        await cleanup()
+
+
+@pytest.mark.asyncio
+async def test_fable_pattern_complete_fails_closed_when_live_inventory_lacks_fable(
+    api_wire: _MockAnthropicWire,
+) -> None:
+    api_wire.model_responses.append(_page("claude-sonnet-5-6", "claude-opus-5-6"))
+    provider = api_wire.provider("claude-fable-*")
+
+    with pytest.raises(KernelInvalidRequestError, match="claude-fable-\\*") as exc_info:
+        await provider.complete(_request())
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.retryable is False
+    assert api_wire.message_requests == []
+    tracks = {t["id"]: t for t in provider.get_model_list_info()["family_tracks"]}
+    assert tracks["claude-fable-*"] == {
+        "id": "claude-fable-*",
+        "family": "fable",
+        "display_name": "Latest Claude Fable",
+        "resolved_model": None,
+        "source": "live",
+    }

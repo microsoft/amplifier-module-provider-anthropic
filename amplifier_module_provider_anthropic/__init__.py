@@ -473,6 +473,7 @@ _FAMILY_TRACK_SPECS: tuple[tuple[str, str, str], ...] = (
     ("claude-sonnet-*", "sonnet", "Latest Claude Sonnet"),
     ("claude-opus-*", "opus", "Latest Claude Opus"),
     ("claude-haiku-*", "haiku", "Latest Claude Haiku"),
+    ("claude-fable-*", "fable", "Latest Claude Fable"),
 )
 
 # A preflight is allowed to rely on these static capability entries.  Regular
