@@ -5993,6 +5993,7 @@ class AnthropicProvider:
             **({"input_limit_independent_of_output": True} if require_measurement else {}),
             "estimated_input_tokens": estimated,
             "input_limit_tokens": limit,
+            "context_window_tokens": limit,
             "context_token_budget": target,
             "max_output_tokens": output,
             "measurement": {
