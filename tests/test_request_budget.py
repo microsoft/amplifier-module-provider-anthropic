@@ -178,7 +178,7 @@ class TestRequestBudget:
         assert decision == {
             "estimated_input_tokens": 254_096,
             "input_limit_tokens": 200_000,
-            "context_window_tokens": 200_000,
+            "context_window_tokens": 1_000_000,
             "context_token_budget": 157_419,
             "max_output_tokens": 12_345,
             "measurement": {

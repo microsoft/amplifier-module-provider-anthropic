@@ -309,11 +309,15 @@ def test_private_storage_has_separate_budget_from_metadata_and_count(monkeypatch
 
 
 def test_request_budget_reports_exact_context_window_tokens():
-    async def check(model: str, enable_1m: bool):
+    async def check(model: str, enable_1m: bool, runtime_max_input: int | None = None):
         provider = AnthropicProvider(
             api_key=SECRET,
             config={"default_model": model, "enable_1m_context": enable_1m, "max_retries": 0},
         )
+        if runtime_max_input is not None:
+            provider._runtime_model_info_cache[model] = module._RuntimeModelInfo(
+                max_input_tokens=runtime_max_input,
+            )
         def serve(wire):
             return httpx2.Response(200, json={"input_tokens": 500})
         async with anthropic.AsyncAnthropic(
@@ -324,9 +328,23 @@ def test_request_budget_reports_exact_context_window_tokens():
             req = ChatRequest(model=model, messages=[Message(role="user", content="hi")])
             return await provider.request_budget(req, context_estimate=100, require_measurement=True)
 
+    # 1. 1M-capable model with retention flag ON -> both window and allowance are 1M.
     decision_1m = asyncio.run(check(MODEL, True))
-    assert decision_1m["context_window_tokens"] == decision_1m["input_limit_tokens"] == 1_000_000
+    assert decision_1m["context_window_tokens"] == 1_000_000
+    assert decision_1m["input_limit_tokens"] == 1_000_000
     assert decision_1m["input_limit_independent_of_output"] is True
 
-    decision_200k = asyncio.run(check(MODEL, False))
-    assert decision_200k["context_window_tokens"] == decision_200k["input_limit_tokens"] == 200_000
+    # 2. 1M-capable model with retention flag OFF -> window stays 1M, allowance is 200k.
+    decision_capped = asyncio.run(check(MODEL, False))
+    assert decision_capped["context_window_tokens"] == 1_000_000
+    assert decision_capped["input_limit_tokens"] == 200_000
+
+    # 3. Genuinely 200k model (not 1M-capable) -> both window and allowance are 200k.
+    decision_haiku = asyncio.run(check("claude-haiku-4-5", False))
+    assert decision_haiku["context_window_tokens"] == 200_000
+    assert decision_haiku["input_limit_tokens"] == 200_000
+
+    # 4. Runtime model metadata takes precedence over static capabilities.
+    decision_runtime = asyncio.run(check(MODEL, False, runtime_max_input=500_000))
+    assert decision_runtime["context_window_tokens"] == 500_000
+    assert decision_runtime["input_limit_tokens"] == 500_000

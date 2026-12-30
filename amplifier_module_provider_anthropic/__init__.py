@@ -5989,11 +5989,18 @@ class AnthropicProvider:
                 context_estimate - 1,
                 max(0, math.floor(context_estimate * limit / estimated) - 1),
             )
+        runtime_info = self._runtime_model_info_cache.get(model)
+        if runtime_info is not None and runtime_info.max_input_tokens:
+            context_window_tokens = runtime_info.max_input_tokens
+        elif caps.supports_1m:
+            context_window_tokens = max(caps.base_context_window, 1_000_000)
+        else:
+            context_window_tokens = limit
         return {
             **({"input_limit_independent_of_output": True} if require_measurement else {}),
             "estimated_input_tokens": estimated,
             "input_limit_tokens": limit,
-            "context_window_tokens": limit,
+            "context_window_tokens": context_window_tokens,
             "context_token_budget": target,
             "max_output_tokens": output,
             "measurement": {
